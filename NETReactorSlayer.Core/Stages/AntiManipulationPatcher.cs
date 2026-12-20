@@ -27,6 +27,14 @@ namespace NETReactorSlayer.Core.Stages
         public void Run(IContext context)
         {
             Context = context;
+            // Snapshot the anti-debugger shape before the anti-tamper initializer sweep: that sweep
+            // blanks static parameterless void methods driven by a cctor, and in NE 6.x the
+            // Debugger.IsAttached check sits in exactly such a method. Without the snapshot the
+            // detector below would report "Couldn't find anti debugger method" even though the
+            // check was neutralised one step earlier.
+            bool antiDebugPattern = Context.Module.GetTypes()
+                .SelectMany(type => type.Methods)
+                .Any(IsAntiDebuggerPattern);
             bool antiTamper = false,
                 antiDebugger = false;
             foreach (var method in Context.Module.GetTypes()
@@ -42,11 +50,13 @@ namespace NETReactorSlayer.Core.Stages
             }
 
             Context.Info.Profile.AntiTamper = antiTamper;
-            Context.Info.Profile.AntiDebug = antiDebugger;
+            Context.Info.Profile.AntiDebug = antiDebugger || antiDebugPattern;
             if (!antiTamper)
                 Context.Logger.Warn("Couldn't find anti tamper method.");
-            if (!antiDebugger)
+            if (!antiDebugger && !antiDebugPattern)
                 Context.Logger.Warn("Couldn't find anti debugger method.");
+            else if (!antiDebugger)
+                Context.Logger.Info("Anti debugger neutralised with runtime initializers.");
 
             NeutraliseRsaAntiTamper();
         }
@@ -178,14 +188,27 @@ namespace NETReactorSlayer.Core.Stages
 
         private bool RemoveAntiDebugger(MethodDef method)
         {
-            if (!method.IsStatic)
-                return false;
-            if (!DotNetUtils.GetCodeStrings(method).Any(x => x.Contains("Debugger Detected")))
+            if (!IsAntiDebuggerPattern(method))
                 return false;
 
             Blank(method);
             Context.Logger.Info("Anti debugger removed.");
             return true;
+        }
+
+        private static bool IsAntiDebuggerPattern(MethodDef method)
+        {
+            if (!method.IsStatic || !method.HasBody || !method.Body.HasInstructions)
+                return false;
+            var instrs = method.Body.Instructions;
+            bool checksDebugger = instrs.Any(instr =>
+                instr.OpCode.Code is Code.Call or Code.Callvirt &&
+                instr.Operand is IMethod callee && callee.Name.String == "get_IsAttached" &&
+                callee.DeclaringType is { } declaring && declaring.Name.String == "Debugger");
+            if (!checksDebugger)
+                return false;
+            return DotNetUtils.GetCodeStrings(method).Any(x => x.Contains("Debugger Detected")) ||
+                   instrs.Any(instr => instr.OpCode.Code == Code.Throw);
         }
 
 
