@@ -1,6 +1,13 @@
 # CHANGELOG
 All releases are documented in this file.
 
+## [v7.0.1 — NETReactorSlayer++](https://github.com/beograd011exe/NETReactorSlayerPlusPlus/compare/v7.0.0...v7.0.1)
+> December 20, 2026
+### :wrench: Changes:
+- Fixed false "NE stub" warning on property accessors with constant bodies (common in WPF view models).
+- Anti-debug detection now recognises `Debugger.IsAttached` checks even when the anti-tamper initializer sweep blanks them first; the profile correctly reports `anti-debug` instead of warning that no check was found.
+- All 74 tests pass; no change to deobfuscation output on existing samples.
+
 ## [v7.0.0.0 — NETReactorSlayer++](https://github.com/beograd011exe/NETReactorSlayerPlusPlus/compare/v6.0.0.0...v7.0.0.0)
 > December 19, 2026
 ### :sparkles: New:

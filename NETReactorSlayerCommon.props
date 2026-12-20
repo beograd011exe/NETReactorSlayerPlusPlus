@@ -11,8 +11,8 @@
         <IsDotNet Condition="!$(TargetFramework.StartsWith(net4))">true</IsDotNet>
         <LangVersion>latest</LangVersion>
         <NeutralLanguage>en</NeutralLanguage>
-        <Version>7.0.0.0</Version>
-        <InformationalVersion>v7.0.0</InformationalVersion>
+        <Version>7.0.1.0</Version>
+        <InformationalVersion>v7.0.1</InformationalVersion>
         <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
         <Copyright>Copyright (C) 2021-2022 CodeStrikers.org; 2026 NETReactorSlayer++ contributors</Copyright>
         <Description>NETReactorSlayer++ - a deobfuscator and unpacker for Eziriz .NET Reactor</Description>
