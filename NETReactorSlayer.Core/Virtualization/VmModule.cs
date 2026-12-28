@@ -16,6 +16,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 
 namespace NETReactorSlayer.Core.Virtualization
@@ -38,6 +39,9 @@ namespace NETReactorSlayer.Core.Virtualization
     {
         public int Index;
         public byte Op;
+
+        /// <summary>Set for remapped builds when the opcode is a plain CIL operator; <see cref="Op" /> is unused then.</summary>
+        public dnlib.DotNet.Emit.OpCode Direct;
 
         /// <summary>null, int, long, float, double or int[] (switch targets).</summary>
         public object Operand;
@@ -75,6 +79,7 @@ namespace NETReactorSlayer.Core.Virtualization
     ///     Parser for NET Reactor's code-virtualization module (the "AnnotationPool.SeparatedAnnotation"
     ///     style resource). Layout, all integers are NE's variable length encoding:
     ///     <code>
+    ///       [byte flag]             only in builds that shuffle the opcode numbers (0 or 1)
     ///       int                     opcode table entry count
     ///       [byte opcode, byte operandKind] * count
     ///       int                     string count, then [int byteLength, UTF-16LE chars] * count
@@ -95,7 +100,45 @@ namespace NETReactorSlayer.Core.Virtualization
         /// <summary>Opcode table entries actually present (used to sanity check a candidate resource).</summary>
         public int OpCount { get; private set; }
 
+        /// <summary>True when the opcode numbers are specific to this build and need <see cref="Remap" />.</summary>
+        public bool ShuffledOpcodes { get; private set; }
+
+        /// <summary>
+        ///     Rewrites build specific opcode numbers to the canonical ones. Opcodes missing from the map become
+        ///     <see cref="UnknownOp" />, which the translator rejects.
+        /// </summary>
+        public void Remap(IReadOnlyDictionary<byte, VmSemantic> map)
+        {
+            foreach (var instruction in Methods.SelectMany(x => x.Instructions))
+                if (map.TryGetValue(instruction.Op, out var semantic))
+                {
+                    instruction.Op = semantic.Direct == null ? semantic.Canonical : UnknownOp;
+                    instruction.Direct = semantic.Direct;
+                }
+                else
+                {
+                    instruction.Op = UnknownOp;
+                }
+
+            ShuffledOpcodes = false;
+        }
+
+        public const byte UnknownOp = 255;
+
         public static bool TryParse(byte[] data, out VmModule module, out string error)
+        {
+            if (TryParseLayout(data, out module, out error))
+                return true;
+            // The parser rejects trailing or missing bytes, so a wrong guess about the flag cannot pass.
+            if (data == null || data.Length < 9 || data[0] > 1 ||
+                !TryParseLayout(data.Skip(1).ToArray(), out module, out _))
+                return false;
+            module.ShuffledOpcodes = true;
+            error = null;
+            return true;
+        }
+
+        private static bool TryParseLayout(byte[] data, out VmModule module, out string error)
         {
             module = null;
             error = null;

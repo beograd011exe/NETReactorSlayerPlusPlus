@@ -52,6 +52,8 @@ namespace NETReactorSlayer.Core.Stages
 
         private void RunInternal()
         {
+            if (Context.Info.Profile.StackVmMethodsRestored > 0)
+                return;
             if (!CodeVirtualizationUtils.Detect(Context))
                 return;
 
@@ -78,6 +80,20 @@ namespace NETReactorSlayer.Core.Stages
 
             Context.Logger.Info($"VM module found: {VmResourceName} ({vm.Methods.Count} method(s), " +
                                 $"{vm.OpCount} opcodes, {vm.Strings.Count} pooled string(s)).");
+
+            if (vm.ShuffledOpcodes)
+            {
+                var map = VmOpcodeMapper.Build(Context.Module);
+                if (map == null)
+                {
+                    Context.Logger.Warn("The VM uses build specific opcode numbers and its interpreter was not found; " +
+                                        "virtualized methods were left as stubs.");
+                    return;
+                }
+
+                vm.Remap(map);
+                Context.Logger.Info($"VM opcode numbers are specific to this build: {map.Count} handlers identified.");
+            }
 
             var devirtualizer = new VmDevirtualizer(Context.Module, vm);
             var restored = 0;
@@ -123,8 +139,15 @@ namespace NETReactorSlayer.Core.Stages
                 recovery.Run();
                 foreach (var line in recovery.Diagnostics)
                     Context.Logger.Info(line);
-                if (recovery.Inlined > 0)
-                    Context.Logger.Info($"{recovery.Inlined} VM string(s) inlined.");
+                if (recovery.Inlined == 0)
+                    return;
+                Context.Logger.Info($"{recovery.Inlined} VM string(s) inlined.");
+                Context.Info.Profile.StringEncryption = true;
+                Context.Info.Profile.StringsDecrypted += recovery.Inlined;
+                if (recovery.Unresolved > 0)
+                    return;
+                Cleaner.AddMethodToBeRemoved(recovery.Reader);
+                Cleaner.AddResourceToBeRemoved(recovery.PoolResource);
             }
             catch (Exception ex)
             {

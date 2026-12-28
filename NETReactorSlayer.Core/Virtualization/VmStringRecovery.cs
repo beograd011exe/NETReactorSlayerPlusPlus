@@ -40,6 +40,11 @@ namespace NETReactorSlayer.Core.Virtualization
         /// <summary>Reader call sites whose key expression could not be evaluated statically.</summary>
         public int Unresolved { get; private set; }
 
+        /// <summary>The string reader and its resource, set once their call sites have been inlined.</summary>
+        public MethodDef Reader { get; private set; }
+
+        public Resource PoolResource { get; private set; }
+
         public List<string> Diagnostics { get; } = new();
 
         public void Run()
@@ -60,6 +65,8 @@ namespace NETReactorSlayer.Core.Virtualization
                 }
 
                 Inlined += count;
+                Reader = candidate.Reader;
+                PoolResource = _module.Resources.FirstOrDefault(x => x.Name.String == candidate.ResourceName);
                 Diagnostics.Add(
                     $"VM string pool recovered from '{candidate.ResourceName}' " +
                     $"({table.Length} bytes) and inlined at {count} call site(s).");
@@ -92,20 +99,19 @@ namespace NETReactorSlayer.Core.Virtualization
                                            called.DeclaringType?.FullName == "System.Text.Encoding"))
                     continue;
 
-                var field = instructions
-                    .Where(x => x.OpCode.Code == Code.Ldsfld && x.Operand is IField)
-                    .Select(x => ((IField)x.Operand).ResolveFieldDef())
-                    .FirstOrDefault(x => x != null && x.FieldSig?.Type?.ElementType == ElementType.SZArray &&
-                                         x.FieldSig.Type.Next.ElementType == ElementType.U1);
-                if (field == null)
-                    continue;
-
                 var resourceName = FindResourceName(method);
-                var provider = FindProvider(method, field);
-                if (provider == null || resourceName == null)
+                if (resourceName == null)
                     continue;
 
-                yield return new ReaderCandidate(method, field, provider, resourceName);
+                // Some builds declare the pool as object. Running the provider shows whether it is a byte[].
+                foreach (var field in instructions
+                             .Where(x => x.OpCode.Code == Code.Ldsfld && x.Operand is IField)
+                             .Select(x => ((IField)x.Operand).ResolveFieldDef())
+                             .Where(x => x?.FieldSig?.Type is SZArraySig { Next: { ElementType: ElementType.U1 } } or
+                                 { ElementType: ElementType.Object })
+                             .Distinct())
+                    if (FindProvider(method, field) is { } provider)
+                        yield return new ReaderCandidate(method, field, provider, resourceName);
             }
         }
 
@@ -247,7 +253,10 @@ namespace NETReactorSlayer.Core.Virtualization
 
                     var text = ResolveString(candidate, table, offset);
                     if (text == null)
+                    {
+                        Unresolved++;
                         continue;
+                    }
 
                     // Replace the argument expression and the call with a single ldstr.
                     var start = FindExpressionStart(instructions, i);
@@ -446,23 +455,38 @@ namespace NETReactorSlayer.Core.Virtualization
 
         /// <summary>
         ///     Resolves one entry of the pool. The reader itself is executed when possible (so unusual
-        ///     layouts are handled); a plain length-prefixed UTF-16 read is used as a fallback.
+        ///     layouts are handled); a plain length-prefixed UTF-16 read is used as a fallback, and for the
+        ///     rest of the pool once the first reads have shown that both give the same text. Executing the
+        ///     reader needs a fresh copy of the pool, which is far too slow for 100,000 call sites.
         /// </summary>
         private string ResolveString(ReaderCandidate candidate, byte[] table, int offset)
         {
-            if (candidate.Emulator != null)
+            var direct = ReadDirect(table, offset);
+            if (candidate.Emulator != null && (direct == null || _readerChecks < ReaderChecks))
                 try
                 {
                     // The reader caches results inside the pool, so hand it a fresh copy every time.
                     candidate.Emulator.SetStatic(candidate.TableField, (byte[])table.Clone());
                     if (candidate.Emulator.Interpret(candidate.Reader, null, offset) is string text)
+                    {
+                        _readerChecks = text == direct ? _readerChecks + 1 : int.MinValue;
                         return text;
+                    }
                 }
                 catch (Exception)
                 {
                     // fall through to the direct read; one bad call site must not abort the others
+                    _readerChecks++;
                 }
 
+            return direct;
+        }
+
+        private const int ReaderChecks = 16;
+        private int _readerChecks;
+
+        private static string ReadDirect(byte[] table, int offset)
+        {
             try
             {
                 if (offset < 0 || offset + 4 > table.Length)

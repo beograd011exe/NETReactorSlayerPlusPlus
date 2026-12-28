@@ -49,7 +49,8 @@ namespace NETReactorSlayer.Core.Virtualization
     /// </summary>
     internal sealed class IlEmulator
     {
-        private const int MaxSteps = 8_000_000;
+        // A string pool of a few megabytes costs a couple of hundred steps per four bytes.
+        private const long MaxSteps = 2_000_000_000;
         private const int MaxDepth = 64;
 
         private readonly ModuleDef _module;
@@ -336,6 +337,26 @@ namespace NETReactorSlayer.Core.Virtualization
                         if (CompareOperands(stack) >= 0)
                             pc = labels[(Instruction)instruction.Operand];
                         break;
+                    case Code.Blt_Un:
+                    case Code.Blt_Un_S:
+                        if (CompareUnsigned(stack) < 0)
+                            pc = labels[(Instruction)instruction.Operand];
+                        break;
+                    case Code.Bgt_Un:
+                    case Code.Bgt_Un_S:
+                        if (CompareUnsigned(stack) > 0)
+                            pc = labels[(Instruction)instruction.Operand];
+                        break;
+                    case Code.Ble_Un:
+                    case Code.Ble_Un_S:
+                        if (CompareUnsigned(stack) <= 0)
+                            pc = labels[(Instruction)instruction.Operand];
+                        break;
+                    case Code.Bge_Un:
+                    case Code.Bge_Un_S:
+                        if (CompareUnsigned(stack) >= 0)
+                            pc = labels[(Instruction)instruction.Operand];
+                        break;
                     case Code.Switch:
                     {
                         var value = AsInt32(stack.Pop());
@@ -353,6 +374,13 @@ namespace NETReactorSlayer.Core.Virtualization
                         break;
                     case Code.Clt:
                         stack.Push(CompareOperands(stack) < 0 ? 1 : 0);
+                        break;
+
+                    case Code.Cgt_Un:
+                        stack.Push(CompareUnsigned(stack) > 0 ? 1 : 0);
+                        break;
+                    case Code.Clt_Un:
+                        stack.Push(CompareUnsigned(stack) < 0 ? 1 : 0);
                         break;
 
                     case Code.Add: Arithmetic(stack, (a, b) => unchecked(a + b)); break;
@@ -554,6 +582,8 @@ namespace NETReactorSlayer.Core.Virtualization
                     return new System.Security.Cryptography.CryptoStream((Stream)args[0],
                         (System.Security.Cryptography.ICryptoTransform)args[1],
                         (System.Security.Cryptography.CryptoStreamMode)args[2]);
+                case "System.Security.Cryptography.RSACryptoServiceProvider":
+                    return new Marker("rsa");
                 case "System.Text.UTF8Encoding":
                     return new UTF8Encoding();
                 case "System.Text.UnicodeEncoding":
@@ -581,7 +611,7 @@ namespace NETReactorSlayer.Core.Virtualization
         }
 
         /// <summary>Models the BCL (and the handful of runtime helpers) the initialisers call.</summary>
-        private static object Intrinsic(IMethod method, object instance, object[] args)
+        private object Intrinsic(IMethod method, object instance, object[] args)
         {
             var declaringType = method.DeclaringType?.FullName ?? string.Empty;
             var name = method.Name.String;
@@ -693,7 +723,16 @@ namespace NETReactorSlayer.Core.Virtualization
                 case "System.Reflection.Assembly::GetManifestResourceStream":
                     throw new EmulationException("resource streams must be provided by the caller");
                 case "System.Reflection.AssemblyName::GetPublicKeyToken":
-                    return null; // unsigned assemblies have no token, and NE only mixes it in when present
+                    // NE mixes the token into the key when there is one; null means unsigned.
+                    return _module.Assembly?.PublicKeyToken?.Data is { Length: > 0 } token ? token.Clone() : null;
+                case "System.Reflection.Assembly::get_Location":
+                    // Empty is what an assembly loaded from memory reports. NE then skips the RSA check of its
+                    // own file, which has nothing to do with the data being decrypted.
+                    return string.Empty;
+                case "System.Type::get_Assembly":
+                    return new Marker("assembly");
+                case "System.Security.Cryptography.RSACryptoServiceProvider::set_UseMachineKeyStore":
+                    return null;
                 case "System.Reflection.MemberInfo::op_Equality":
                 case "System.Reflection.MethodInfo::op_Equality":
                 case "System.Reflection.MethodBase::op_Equality":
@@ -767,6 +806,18 @@ namespace NETReactorSlayer.Core.Virtualization
             var right = stack.Pop();
             var left = stack.Pop();
             return Compare(left, right);
+        }
+
+        /// <summary>Same as <see cref="CompareOperands" /> for the .un opcodes; "x > null" is IL's "x != null".</summary>
+        private static int CompareUnsigned(Stack<object> stack)
+        {
+            var right = stack.Pop();
+            var left = stack.Pop();
+            if (left is null or not ValueType || right is null or not ValueType)
+                return Equals(left, right) ? 0 : left == null ? -1 : 1;
+            if (left is double or float || right is double or float)
+                return AsDouble(left).CompareTo(AsDouble(right));
+            return AsUInt64(left).CompareTo(AsUInt64(right));
         }
 
         private static bool IsZero(object value) => AsInt64(value) == 0;

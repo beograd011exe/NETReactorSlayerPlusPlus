@@ -1,6 +1,15 @@
 # CHANGELOG
 All releases are documented in this file.
 
+## Unreleased
+### :sparkles: New:
+- Stack VM: support for builds that shuffle the opcode numbers. The meaning of every opcode is recovered from the interpreter's own handlers; an unrecognised one is reported, never guessed.
+- Stack VM: address-of wrappers (`ldloca`/`ldarga`/`ldflda`/`ldsflda`), `stind` and `box` are classified from the wrapper classes' restored bodies (verified on a 6.9 build with 19/19 methods restored).
+- Strings and embedded resources are now decrypted when their loader is virtualized and the VM interpreter is NecroBit encrypted. Works with `--static-only`.
+### :wrench: Changes:
+- Fixed method inlining dropping a call that a branch jumped to, which left methods with an invalid stack.
+- Methods that only VM bytecode refers to are no longer deleted before devirtualization.
+- Type restoring no longer takes many minutes on modules with tens of thousands of methods.
 ## [v7.0.1 — NETReactorSlayer++](https://github.com/beograd011exe/NETReactorSlayerPlusPlus/compare/v7.0.0...v7.0.1)
 > December 20, 2026
 ### :wrench: Changes:

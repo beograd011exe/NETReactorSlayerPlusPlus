@@ -43,11 +43,8 @@ namespace NETReactorSlayer.Core.Stages
                             !IsCompatibleType(method.DeclaringType, methodDef.DeclaringType))
                             continue;
                         count++;
-                        method.Body.Instructions[i].OpCode = OpCodes.Nop;
-                        method.Body.Instructions[i].Operand = null;
                         length += instructions.Count;
-                        foreach (var instr in instructions)
-                            method.Body.Instructions.Insert(i++, instr);
+                        i = ReplaceCall(method.Body.Instructions, i, instructions);
                         method.Body.UpdateInstructionOffsets();
                         proxies.Add(methodDef);
                     }
@@ -69,10 +66,25 @@ namespace NETReactorSlayer.Core.Stages
                 }
                 catch { }
 
+            proxies.ExceptWith(CodeVirtualizationUtils.GetMethodsUsedByVm(context));
             foreach (var method in proxies)
                 method.DeclaringType.Remove(method);
             InlinedMethods += count;
             context.Info.Profile.MethodsInlined += (int)count;
+        }
+
+        /// <summary>
+        ///     Replaces the call at <paramref name="index" /> and returns the index of the last new instruction.
+        ///     The old instruction stays in front as a nop: branches and exception handlers point at it, so
+        ///     anything placed before it would be skipped by a jump to the call.
+        /// </summary>
+        internal static int ReplaceCall(IList<Instruction> code, int index, IEnumerable<Instruction> replacement)
+        {
+            code[index].OpCode = OpCodes.Nop;
+            code[index].Operand = null;
+            foreach (var instruction in replacement)
+                code.Insert(++index, instruction);
+            return index;
         }
 
         private static bool IsInlineMethod(MethodDef method, out List<Instruction> instructions)

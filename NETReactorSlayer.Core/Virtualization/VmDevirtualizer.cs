@@ -129,6 +129,13 @@ namespace NETReactorSlayer.Core.Virtualization
             foreach (var instruction in vmMethod.Instructions)
             {
                 var startIndex = code.Count;
+                if (instruction.Direct != null)
+                {
+                    TranslateDirect(instruction);
+                    labels[instruction.Index] = code[startIndex];
+                    continue;
+                }
+
                 switch (instruction.Op)
                 {
                     case 166: // ldc.i4
@@ -637,6 +644,44 @@ namespace NETReactorSlayer.Core.Virtualization
 
             body.MaxStack = (ushort)Math.Min(ushort.MaxValue, Math.Max(8u, maxStack));
             return body;
+
+            void TranslateDirect(VmInstruction instruction)
+            {
+                var opCode = instruction.Direct;
+                if (opCode.OperandType == OperandType.InlineBrTarget)
+                {
+                    Pop();
+                    Pop();
+                    pendingBranches.Add((Emit(opCode), AsInt(instruction.Operand)));
+                }
+                else if (opCode.Code is Code.Ceq or Code.Clt or Code.Clt_Un or Code.Cgt or Code.Cgt_Un)
+                    ComparePush(opCode);
+                else if (opCode.StackBehaviourPop == StackBehaviour.Pop1_pop1)
+                    Binary(opCode);
+                else if (opCode.Code == Code.Box)
+                {
+                    var type = TypeSigOf(ResolveType(instruction.Operand));
+                    Pop();
+                    Emit(OpCodes.Box, type?.ToTypeDefOrRef());
+                    Push(_module.CorLibTypes.Object);
+                }
+                else
+                    Convert(opCode, ConversionResult(opCode));
+            }
+
+            // Only types that need a box when stored into an object slot matter; null means "unknown".
+            TypeSig ConversionResult(OpCode opCode) => opCode.Code switch
+            {
+                Code.Neg or Code.Not => null,
+                _ => opCode.StackBehaviourPush switch
+                {
+                    StackBehaviour.Pushi8 => _module.CorLibTypes.Int64,
+                    StackBehaviour.Pushr4 => _module.CorLibTypes.Single,
+                    StackBehaviour.Pushr8 => _module.CorLibTypes.Double,
+                    StackBehaviour.Pushi => _module.CorLibTypes.Int32,
+                    _ => null
+                }
+            };
 
             void Ldelem(OpCode opCode, TypeSig elementType)
             {

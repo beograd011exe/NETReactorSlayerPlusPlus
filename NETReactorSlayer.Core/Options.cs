@@ -222,11 +222,15 @@ namespace NETReactorSlayer.Core
             new AntiManipulationPatcher(),
             new MethodInliner(),
             new ProxyCallFixer(),
+            // Again, for targets whose VM interpreter is itself NecroBit encrypted: the first run sees only
+            // encrypted bodies there. Does nothing when the first run already restored the stubs. The
+            // interpreter is recognised by its type tokens, so those have to be restored before.
+            new TokenDeobfuscator(),
+            new CodeVirtualization(),
             new StringDecrypter(),
             new ResourceResolver(),
             new AssemblyResolver(),
             new CosturaDumper(),
-            new TokenDeobfuscator(),
             new BooleanDecrypter(),
             new MethodInliner(), // Fixed12: second pass, booleans expose more outlined methods
             new StrongNamePatcher(),

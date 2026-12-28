@@ -53,7 +53,7 @@ GUI             |  CLI
 | Feature | What the slayer does |
 |---|---|
 | **Code virtualization (7.7.2 / 7.7.5.0 register VM)** | Dumps the VM programs from the running runtime, decodes the per-instruction keystream offline, and translates each virtualized method back to IL. Handles per-build randomized handler numbers, the plaintext semantic opcode stream, per-build operand scrambling, `int`/`long`/`ulong`/`double` arguments, byref/out parameters, generic methods with hidden arguments, jump-table switches, call sites/callbacks, and structured `try`/`catch`/`finally` handlers. |
-| **Code virtualization (6.x stack VM)** | Parses the embedded VM module and restores virtualized method bodies. |
+| **Code virtualization (6.x stack VM)** | Parses the embedded VM module and restores virtualized method bodies. Builds that shuffle their opcode numbers are mapped by classifying the interpreter's own handlers; an unrecognised opcode fails that method instead of being guessed. |
 | **NecroBit** | Restores encrypted method bodies from the body table (`DumpedMethodsRestorer`). 7.x builds with exception-handler methods are recovered dynamically from the loaded module. Native-code initializers are neutralised. |
 | **Anti-tamper / anti-debug** | Blanks the anti-tamper check and its native initializers; neutralises RSA/DSA signature gates (`VerifyHash` / `VerifyData` / `VerifySignature` wrappers) used by `virtualization_protect_other_features`. |
 | **String encryption** | Static decryption of the encrypted string resource (V37/V38 layouts) plus a dynamic fallback that invokes the embedded decrypter (with a stack-trace patch for NE's stack-walk guard). Handles chained key derivation. |

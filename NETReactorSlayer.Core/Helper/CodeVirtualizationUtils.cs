@@ -18,6 +18,7 @@ using System.Linq;
 using dnlib.DotNet;
 using dnlib.DotNet.Emit;
 using NETReactorSlayer.Core.Abstractions;
+using NETReactorSlayer.Core.Virtualization;
 
 namespace NETReactorSlayer.Core.Helper
 {
@@ -72,6 +73,28 @@ namespace NETReactorSlayer.Core.Helper
                     result.Add(new KeyValuePair<MethodDef, int>(method, index));
                     break;
                 }
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        ///     Methods that VM bytecode refers to by token. No IL shows these references, so a stage that deletes
+        ///     "unused" methods before the stubs are devirtualized has to leave them alone.
+        /// </summary>
+        public static HashSet<MethodDef> GetMethodsUsedByVm(IContext context)
+        {
+            var result = new HashSet<MethodDef>();
+            if (context.Info.Profile.StackVmMethodsRestored > 0)
+                return result;
+            foreach (var resource in context.Module.Resources.OfType<EmbeddedResource>())
+            {
+                if (!VmModule.TryParse(resource.CreateReader().ToArray(), out var vm, out _))
+                    continue;
+                foreach (var operand in vm.Methods.SelectMany(x => x.Instructions).Select(x => x.Operand).OfType<int>())
+                    // Opcode meanings are not known yet; a constant that looks like a token only keeps a method.
+                    if (operand >> 24 == 0x06 && context.Module.ResolveToken((uint)operand) is MethodDef method)
+                        result.Add(method);
             }
 
             return result;

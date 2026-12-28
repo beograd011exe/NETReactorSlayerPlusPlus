@@ -199,16 +199,19 @@ namespace NETReactorSlayer.De4dot
                 modified = true;
             }
 
+            // A linear search here took more than 15 minutes on a module with 50,000 methods.
+            var modifiedMethods = new Dictionary<IMethod, MethodDef>(MethodEqualityComparer.CompareDeclaringTypes);
+            foreach (var method in methods)
+                if (!modifiedMethods.ContainsKey(method))
+                    modifiedMethods.Add(method, method);
+
             foreach (var instr in _allMethods.Where(x => x.HasBody && x.Body.HasInstructions)
                          .SelectMany(method => method.Body.Instructions.Where(x => x.Operand != null)))
                 try
                 {
                     if (instr.Operand is not IMethod calledMethod)
                         continue;
-                    var methodDef = methods
-                        .FirstOrDefault(x => MethodEqualityComparer.CompareDeclaringTypes
-                            .Equals(calledMethod, x));
-                    if (methodDef == null)
+                    if (!modifiedMethods.TryGetValue(calledMethod, out var methodDef))
                         continue;
                     instr.Operand = methodDef;
                 }

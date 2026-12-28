@@ -68,10 +68,10 @@ namespace NETReactorSlayer.Core.Stages
                 if (count > 0)
                 {
                     Context.Info.Profile.StringEncryption = true;
-                    Context.Info.Profile.StringsDecrypted = (int)count;
+                    Context.Info.Profile.StringsDecrypted += (int)count;
                     Context.Logger.Info(count + " Strings decrypted.");
                 }
-                else
+                else if (Context.Info.Profile.StringsDecrypted == 0) // the VM stage may have inlined them already
                     Context.Logger.Warn("Couldn't find any encrypted string.");
             }
             catch (Exception ex)
