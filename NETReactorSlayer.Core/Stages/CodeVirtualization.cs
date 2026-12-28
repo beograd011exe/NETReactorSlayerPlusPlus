@@ -102,7 +102,13 @@ namespace NETReactorSlayer.Core.Stages
             foreach (var stub in stubs.OrderBy(x => x.Value))
                 try
                 {
-                    var body = devirtualizer.Translate(stub.Value, stub.Key);
+                    // Each VM method names the method it belongs to, and the interpreter relies on that token. The
+                    // index read from the stub is a guess: the constant before the call may be an argument's.
+                    var token = stub.Key.MDToken.ToInt32();
+                    var index = vm.Methods.FindIndex(x => x.Token == token);
+                    if (index < 0)
+                        throw new VirtualizationException("the VM module has no method with this token");
+                    var body = devirtualizer.Translate(index, stub.Key);
                     stub.Key.FreeMethodBody();
                     stub.Key.Body = body;
                     restored++;

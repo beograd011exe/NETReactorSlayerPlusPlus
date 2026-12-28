@@ -237,7 +237,7 @@ namespace NETReactorSlayer.Core.Stages
                     }
                     if (program.CallSites != null && program.CallSites.Any(x => x.TargetSlot >= 0) &&
                         method.Body != null && method.MethodSig != null &&
-                        program.ArgKinds != null && program.ArgKinds.Length > method.MethodSig.Params.Count)
+                        program.ArgKinds != null && program.ArgKinds.Length > method.Parameters.Count)
                         AttachGenericTargets(method, program);
                     var body = RegVmTranslator.Translate(method, program, decoded, roles, module);
                     method.FreeMethodBody();
@@ -286,7 +286,7 @@ namespace NETReactorSlayer.Core.Stages
                     continue;
                 var slot = objIdx < program.ObjArgSlots.Length ? program.ObjArgSlots[objIdx] : -1;
                 objIdx++;
-                if (i >= method.MethodSig.Params.Count)
+                if (i >= method.Parameters.Count)
                     hiddenSlots.Add(slot);
             }
 

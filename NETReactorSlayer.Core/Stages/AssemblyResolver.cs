@@ -15,7 +15,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
 using de4dot.blocks;
 using dnlib.DotNet;
@@ -40,16 +39,21 @@ namespace NETReactorSlayer.Core.Stages
             if (assemblies.Count < 1)
                 return;
 
-            Cleaner.AddCallToBeRemoved(_initialMethod);
             foreach (var asm in assemblies)
             {
+                if (!DeobUtils.DumpAssembly(Context.Options.SourceDir, asm.CreateReader().ToArray(), asm.Name + ".dll"))
+                {
+                    Context.Logger.Warn($"Couldn't dump embedded assembly '{asm.Name}'; its resource was kept.");
+                    continue;
+                }
+
                 Cleaner.AddResourceToBeRemoved(asm);
                 count++;
-                var name = GetAssemblyName(asm, false) + ".dll";
-                try { File.WriteAllBytes(Context.Options.SourceDir + "\\" + name, asm.CreateReader().ToArray()); }
-                catch { }
             }
 
+            // The resolver has to stay for whatever is still embedded.
+            if (count == assemblies.Count)
+                Cleaner.AddCallToBeRemoved(_initialMethod);
             Context.Logger.Info(count + " Embedded assemblies dumped (DNR).");
         }
 
@@ -125,18 +129,6 @@ namespace NETReactorSlayer.Core.Stages
             }
 
             return result;
-        }
-
-        private static string GetAssemblyName(EmbeddedResource resource, bool fullName)
-        {
-            try
-            {
-                using var module = ModuleDefMD.Load(resource.CreateReader().ToArray());
-                if (fullName)
-                    return module.Assembly.FullName;
-                return module.Assembly.Name;
-            }
-            catch { return null; }
         }
 
         private readonly string[] _locals1 =

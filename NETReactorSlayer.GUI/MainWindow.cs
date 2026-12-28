@@ -106,13 +106,8 @@ namespace NETReactorSlayer.GUI
 
             SetButtonStatus(true);
             await Task.Delay(500);
-            _arguments.Clear();
-            _arguments.Append($"\"{txtInput.Text}\"");
+            var arguments = BuildArguments();
             _logger.Clear();
-            foreach (Control control in tabelOptions.Controls)
-                if (control.Tag is string command && control is NrsCheckBox checkBox)
-                    _arguments.Append($" {command} {checkBox.Checked}");
-            _arguments.Append(" --no-pause True");
             _logger.Write("\r\n  Started deobfuscation: ");
             _logger.WriteLine($"{DateTime.Now:yyyy-MM-dd HH:mm:ss}", Color.SteelBlue);
             bool isX64;
@@ -151,12 +146,12 @@ namespace NETReactorSlayer.GUI
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8,
-                Arguments = _arguments.ToString(),
+                Arguments = arguments,
                 WindowStyle = ProcessWindowStyle.Hidden,
                 UseShellExecute = false,
                 FileName = !isX64
-                    ? $"{Path.Combine(Environment.CurrentDirectory, "NETReactorSlayer++.CLI.exe")}"
-                    : $"{Path.Combine(Environment.CurrentDirectory, "NETReactorSlayer++-x64.CLI.exe")}"
+                    ? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "NETReactorSlayer++.CLI.exe")
+                    : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "NETReactorSlayer++-x64.CLI.exe")
             };
             var isPidLogged = false;
             var process = new Process();
@@ -173,28 +168,19 @@ namespace NETReactorSlayer.GUI
                 if (evnt.Data == null)
                     return;
                 var data = evnt.Data;
-                var prefix = string.Empty;
-                var prefixColor = Color.Empty;
-                if (data.Contains("["))
-                    prefix = data.Substring(data.IndexOf("[", StringComparison.Ordinal) + 1,
-                        data.IndexOf("]", StringComparison.Ordinal) - 3);
-
-                prefixColor = prefix switch
+                var line = LogLine.Match(data);
+                if (line.Success)
                 {
-                    "ERROR" => Color.Firebrick,
-                    "WARN" => Color.DarkGoldenrod,
-                    "INFO" => Color.MediumSeaGreen,
-                    _ => prefixColor
-                };
-
-                if (!string.IsNullOrWhiteSpace(prefix) && prefixColor != Color.Empty)
-                {
+                    var prefix = line.Groups[1].Value;
                     _logger.Write("  [");
-                    _logger.Write(prefix, prefixColor);
+                    _logger.Write(prefix, prefix switch
+                    {
+                        "ERROR" => Color.Firebrick,
+                        "WARN" => Color.DarkGoldenrod,
+                        _ => Color.MediumSeaGreen
+                    });
                     _logger.Write("] ");
-                    data = data.Substring(prefix.Length + 4);
-                    while (data.Length > 0 && data[0] == ' ')
-                        data = data.Substring(1);
+                    data = line.Groups[2].Value;
                 }
 
                 _logger.WriteLine(data);
@@ -208,18 +194,53 @@ namespace NETReactorSlayer.GUI
             };
             process.EnableRaisingEvents = true;
             process.StartInfo = startInfo;
-            process.Start();
+            try
+            {
+                process.Start();
+            }
+            catch (Exception ex)
+            {
+                _logger.Write("  Error: ");
+                _logger.WriteLine($"couldn't start {startInfo.FileName}: {ex.Message}", Color.Firebrick);
+                SetButtonStatus(false);
+                return;
+            }
+
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
             while (!process.HasExited)
                 await Task.Delay(1000);
+            var succeeded = process.ExitCode == 0;
+            process.Dispose();
             SetButtonStatus(false);
             pnlBase.Focus();
             SuspendLayout();
-            MsgBox.Show("The deobfuscation process is complete, For more info checkout logs section.", "Completed",
-                MsgBox.MsgButtons.Ok, MsgBox.MsgIcon.Info, this);
+            MsgBox.Show(succeeded
+                    ? "The deobfuscation process is complete, For more info checkout logs section."
+                    : "The deobfuscation failed, no output was saved. For more info checkout logs section.",
+                succeeded ? "Completed" : "Failed", MsgBox.MsgButtons.Ok,
+                succeeded ? MsgBox.MsgIcon.Info : MsgBox.MsgIcon.Error, this);
             Focus();
             ResumeLayout(false);
+        }
+
+        private string BuildArguments()
+        {
+            var arguments = new StringBuilder($"\"{txtInput.Text}\"");
+            foreach (var checkBox in tabelOptions.Controls.OfType<NrsCheckBox>())
+                if (checkBox == chkRename)
+                {
+                    // The tag is "--rename FLAGS" or "--dont-rename", and the box can be off with either:
+                    // "--dont-rename False" would ask for the opposite of an unchecked box.
+                    var flags = $"{chkRename.Tag}".Replace("--dont-rename", "").Replace("--rename", "").Trim();
+                    arguments.Append(chkRename.Checked && flags.Length > 0
+                        ? $" --rename {flags} True"
+                        : " --dont-rename True");
+                }
+                else if (checkBox.Tag is string { Length: > 0 } command)
+                    arguments.Append($" {command} {checkBox.Checked}");
+
+            return arguments.Append(" --no-pause True").ToString();
         }
 
         private new void Closing(object sender, FormClosingEventArgs e)
@@ -299,7 +320,7 @@ namespace NETReactorSlayer.GUI
             try
             {
                 BeginControlUpdate(txtLogs);
-                txtLogs.SelectionStart = txtLogs.Find(txtLogs.Lines[scrollbarLogs.Value]) - 1;
+                txtLogs.SelectionStart = txtLogs.Lines.Take(scrollbarLogs.Value).Sum(x => x.Length + 1);
                 txtLogs.SelectionLength = 0;
                 txtLogs.ScrollToCaret();
             }
@@ -345,7 +366,11 @@ namespace NETReactorSlayer.GUI
                 txtInput.Text = openFileDialog.FileName;
         }
 
-        private void copyLogsToolStripMenuItem_Click(object sender, EventArgs e) => Clipboard.SetText(txtLogs.Text);
+        private void copyLogsToolStripMenuItem_Click(object sender, EventArgs e)
+        {
+            if (txtLogs.TextLength > 0) // SetText rejects an empty string
+                Clipboard.SetText(txtLogs.Text);
+        }
 
         protected override void WndProc(ref Message m)
         {
@@ -594,13 +619,16 @@ Website: github.com/beograd011exe/NETReactorSlayerPlusPlus", "About NETReactorSl
             var currentVersionStr =
                 FileVersionInfo.GetVersionInfo(Assembly.GetExecutingAssembly().Location).FileVersion;
 
-            if (int.TryParse(Regex.Match(latestVersionStr, @"\d+\.\d+\.\d+\.\d+").Value.Replace(".", string.Empty),
-                    out var latestVersion) && int.TryParse(
-                    Regex.Match(currentVersionStr, @"\d+\.\d+\.\d+\.\d+").Value.Replace(".", string.Empty),
-                    out var currentVersion))
-                return latestVersion <= currentVersion;
+            var latestVersion = ParseVersion(latestVersionStr);
+            return latestVersion == null || latestVersion <= ParseVersion(currentVersionStr);
+        }
 
-            return true;
+        /// <summary>Reads "v7.0.2" as well as "7.0.2.0"; missing parts count as 0. Null when there is no version.</summary>
+        private static Version ParseVersion(string text)
+        {
+            var match = Regex.Match(text, @"(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?");
+            int Part(int group) => int.TryParse(match.Groups[group].Value, out var value) ? value : 0;
+            return match.Success ? new Version(Part(1), Part(2), Part(3), Part(4)) : null;
         }
 
         private void SetRenamingOptions(object sender, EventArgs e)
@@ -657,7 +685,7 @@ Website: github.com/beograd011exe/NETReactorSlayerPlusPlus", "About NETReactorSl
             ctxRename.Show(chkRename, new Point(e.X, e.Y));
         }
 
-        private readonly StringBuilder _arguments = new();
+        private static readonly Regex LogLine = new(@"^\s*\[(ERROR|WARN|INFO)\]\s*(.*)$");
         private readonly Logger _logger;
         private bool _isClosing;
         private bool _isLogsScrollLocked;

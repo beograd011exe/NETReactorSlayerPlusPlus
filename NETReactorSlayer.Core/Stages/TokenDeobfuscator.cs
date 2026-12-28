@@ -71,9 +71,10 @@ namespace NETReactorSlayer.Core.Stages
                                 if (methodDef != typeMethod && methodDef != fieldMethod)
                                     continue;
                                 var token = (uint)(int)block.Instructions[i].Operand;
+                                if (context.Module.ResolveToken(token, gpContext) is not ITokenOperand resolved)
+                                    continue;
                                 block.Instructions[i] = new Instr(OpCodes.Nop.ToInstruction());
-                                block.Instructions[i + 1] = new Instr(new Instruction(OpCodes.Ldtoken,
-                                    context.Module.ResolveToken(token, gpContext) as ITokenOperand));
+                                block.Instructions[i + 1] = new Instr(new Instruction(OpCodes.Ldtoken, resolved));
                                 count++;
                             }
                             catch { }

@@ -118,5 +118,59 @@ namespace NETReactorSlayer.Tests
 
             Assert.Equal(ElementType.Object, field.FieldSig.Type.ElementType);
         }
+
+        [Fact]
+        public void FieldAccessTypesTheOwnerNotTheFieldValue()
+        {
+            var module = new ModuleDefUser("t");
+            var owner = new TypeDefUser("Ns", "Owner", module.CorLibTypes.Object.TypeDefOrRef);
+            module.Types.Add(owner);
+            var field = new FieldDefUser("Text", new FieldSig(module.CorLibTypes.String), FieldAttributes.Public);
+            owner.Fields.Add(field);
+            var method = new MethodDefUser("Read",
+                MethodSig.CreateStatic(module.CorLibTypes.String, module.CorLibTypes.Object),
+                MethodAttributes.Static | MethodAttributes.Public) { Body = new CilBody() };
+            owner.Methods.Add(method);
+            method.Parameters.UpdateParameterTypes();
+            method.Body.Instructions.Add(OpCodes.Ldarg_0.ToInstruction());
+            method.Body.Instructions.Add(OpCodes.Ldfld.ToInstruction(field));
+            method.Body.Instructions.Add(OpCodes.Ret.ToInstruction());
+
+            new NETReactorSlayer.De4dot.TypesRestorer(module).Deobfuscate();
+
+            Assert.Equal("Ns.Owner", method.MethodSig.Params[0].FullName);
+        }
+
+        [Fact]
+        public void VoidMethodNamedLikeAGetterDoesNotStopTheRenamer()
+        {
+            var user = new ModuleDefUser("t.dll");
+            new AssemblyDefUser("t").Modules.Add(user);
+            var type = new TypeDefUser("Ns", "Program", user.CorLibTypes.Object.TypeDefOrRef);
+            user.Types.Add(type);
+            foreach (var (name, result) in new[]
+                         { ("get_Nothing", user.CorLibTypes.Void), ("get_Value", user.CorLibTypes.Int32) })
+            {
+                var method = new MethodDefUser(name, MethodSig.CreateStatic(result),
+                    MethodAttributes.Static | MethodAttributes.Public) { Body = new CilBody() };
+                if (result.ElementType != ElementType.Void)
+                    method.Body.Instructions.Add(OpCodes.Ldc_I4_0.ToInstruction());
+                method.Body.Instructions.Add(OpCodes.Ret.ToInstruction());
+                type.Methods.Add(method);
+            }
+
+            var stream = new System.IO.MemoryStream();
+            user.Write(stream);
+            var module = ModuleDefMD.Load(stream.ToArray());
+            var file = new NETReactorSlayer.De4dot.ObfuscatedFile(module,
+                new NETReactorSlayer.De4dot.DeobfuscatorInfo(module, false).CreateDeobfuscator());
+            file.DeobfuscatorOptions.RenamerFlags |= NETReactorSlayer.De4dot.Renamer.RenamerFlags.RenameProperties |
+                NETReactorSlayer.De4dot.Renamer.RenamerFlags.RestoreProperties |
+                NETReactorSlayer.De4dot.Renamer.RenamerFlags.RestorePropertiesFromNames;
+
+            new NETReactorSlayer.De4dot.Renamer.Renamer(file).Rename();
+
+            Assert.Equal("Value", Assert.Single(module.Find("Ns.Program", false).Properties).Name.String);
+        }
     }
 }

@@ -494,7 +494,7 @@ namespace NETReactorSlayer.De4dot.Renamer
                 return;
             var propType = sig.RetType;
             var propDef = CreateProperty(ownerType, name, propType, propMethod.MethodDef, null);
-            if (propDef.GetMethod != null)
+            if (propDef is not { GetMethod: null }) // null: a "get_X" that returns void is no getter
                 return;
             propDef.PropertyDef.GetMethod = propMethod.MethodDef;
             propDef.GetMethod = propMethod;
@@ -1157,7 +1157,7 @@ namespace NETReactorSlayer.De4dot.Renamer
 
             var prefix = GetPrefix(propType);
 
-            var name = elementType.TypeName;
+            var name = elementType?.TypeName ?? "";
             int i;
             if ((i = name.IndexOf('`')) >= 0)
                 name = name.Substring(0, i);

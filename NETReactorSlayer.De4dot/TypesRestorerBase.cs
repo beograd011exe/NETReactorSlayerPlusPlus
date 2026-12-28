@@ -326,10 +326,10 @@ namespace NETReactorSlayer.De4dot
 
         private void DeobfuscateMethod(MethodDef method)
         {
+            _argInfos.Clear(); // before any return: the caller looks at it for this method
             if (!method.IsStatic || method.Body == null)
                 return;
 
-            _argInfos.Clear();
             if (_delegateTargets.Contains(method))
                 return;
 
@@ -433,8 +433,9 @@ namespace NETReactorSlayer.De4dot
                         pushedArgs = MethodStack.GetPushedArgInstructions(instructions, i);
                         if (pushedArgs.NumValidArgs < 1)
                             break;
+                        // The argument is the object that has the field, not the value of the field.
                         AddMethodArgType(method, GetParameter(methodParams, pushedArgs.GetEnd(0)),
-                            instr.Operand as IField);
+                            (instr.Operand as IField)?.DeclaringType);
                         break;
 
                     case Code.Starg:

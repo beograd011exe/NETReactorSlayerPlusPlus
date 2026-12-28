@@ -94,6 +94,9 @@ namespace NETReactorSlayer.Core.Stages
             foreach (var method in module.GetTypes()
                          .SelectMany(type => type.Methods.Where(x => x.HasBody && x.Body.HasInstructions)))
             {
+                // "return 1" only answers a yes/no question; anything else that verifies is more than a wrapper.
+                if (method.ReturnType.ElementType is not (ElementType.Boolean or ElementType.I4 or ElementType.I8))
+                    continue;
                 if (!method.Body.Instructions.Any(instr =>
                         instr.OpCode.Code is Code.Call or Code.Callvirt &&
                         instr.Operand is IMethod callee &&
@@ -127,7 +130,8 @@ namespace NETReactorSlayer.Core.Stages
         /// </summary>
         private bool RemoveAntiTamper(MethodDef method)
         {
-            if (!method.IsStatic)
+            // Blanking leaves a lone "ret", which is only valid in a void method.
+            if (!method.IsStatic || method.ReturnType.ElementType != ElementType.Void)
                 return false;
             if (!DotNetUtils.GetCodeStrings(method).Any(x => x.Contains("is tampered")))
                 return false;
@@ -198,7 +202,8 @@ namespace NETReactorSlayer.Core.Stages
 
         private static bool IsAntiDebuggerPattern(MethodDef method)
         {
-            if (!method.IsStatic || !method.HasBody || !method.Body.HasInstructions)
+            if (!method.IsStatic || !method.HasBody || !method.Body.HasInstructions ||
+                method.ReturnType.ElementType != ElementType.Void)
                 return false;
             var instrs = method.Body.Instructions;
             bool checksDebugger = instrs.Any(instr =>

@@ -13,11 +13,14 @@
     along with NETReactorSlayer.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using dnlib.DotNet;
+using dnlib.DotNet.Emit;
 using NETReactorSlayer.Core.Abstractions;
+using NETReactorSlayer.Core.Helper;
 
 namespace NETReactorSlayer.Core.Stages
 {
@@ -26,75 +29,61 @@ namespace NETReactorSlayer.Core.Stages
         public void Run(IContext context)
         {
             long count = 0;
-            foreach (var resource in context.Module.Resources)
+            var failed = false;
+            Resource metadata = null;
+            foreach (var resource in context.Module.Resources.OfType<EmbeddedResource>())
             {
-                if (resource is not EmbeddedResource embeddedResource)
-                    continue;
-                if (embeddedResource.Name == "costura.metadata")
+                if (resource.Name == "costura.metadata")
                 {
-                    Cleaner.AddResourceToBeRemoved(embeddedResource);
+                    metadata = resource;
                     continue;
                 }
 
-                if (!embeddedResource.Name.EndsWith(".compressed"))
+                if (!resource.Name.StartsWith("costura.") || !resource.Name.EndsWith(".compressed"))
                     continue;
-                Cleaner.AddResourceToBeRemoved(embeddedResource);
-                count++;
+                byte[] data;
                 try
                 {
-                    using var resourceStream = embeddedResource.CreateReader().AsStream();
-                    using var deflateStream = new DeflateStream(resourceStream, CompressionMode.Decompress);
+                    using var deflateStream =
+                        new DeflateStream(resource.CreateReader().AsStream(), CompressionMode.Decompress);
                     using var memoryStream = new MemoryStream();
                     deflateStream.CopyTo(memoryStream);
-                    try
-                    {
-                        memoryStream.Position = 0L;
-                        File.WriteAllBytes(
-                            $"{context.Options.SourceDir}\\{GetAssemblyName(memoryStream.ToArray(), false)}.dll",
-                            memoryStream.ToArray());
-                    }
-                    catch
-                    {
-                        File.WriteAllBytes(
-                            $"{context.Options.SourceDir}\\{embeddedResource.Name.Replace(".compressed", "").Replace("costura.", "")}",
-                            memoryStream.ToArray());
-                    }
-
-                    memoryStream.Close();
-                    deflateStream.Close();
+                    data = memoryStream.ToArray();
                 }
-                catch { }
+                catch
+                {
+                    failed = true;
+                    continue;
+                }
+
+                var name = resource.Name.Replace(".compressed", "").Replace("costura.", "");
+                if (!DeobUtils.DumpAssembly(context.Options.SourceDir, data, name))
+                {
+                    failed = true;
+                    continue;
+                }
+
+                Cleaner.AddResourceToBeRemoved(resource);
+                count++;
             }
 
-            try
+            if (failed)
+                context.Logger.Warn("Some Costura.Fody resources could not be dumped; they and the loader were kept.");
+            else
             {
-                var cctor = context.Module.GlobalType.FindStaticConstructor();
-                if (cctor.HasBody && cctor.Body.HasInstructions)
-                    for (var i = 0; i < cctor.Body.Instructions.ToList().Count; i++)
-                    {
-                        if (cctor.Body.Instructions[i].Operand == null || !cctor.Body.Instructions[i].Operand
-                                .ToString()!.Contains("Costura.AssemblyLoader::Attach()"))
-                            continue;
-                        cctor.Body.Instructions.RemoveAt(i);
-                        break;
-                    }
+                Cleaner.AddResourceToBeRemoved(metadata);
+                foreach (var instruction in context.Module.GlobalType?.FindStaticConstructor()?.Body?.Instructions
+                             .Where(x => x.Operand is IMethod method &&
+                                         method.FullName.Contains("Costura.AssemblyLoader::Attach()"))
+                             .ToList() ?? new List<Instruction>())
+                {
+                    instruction.OpCode = OpCodes.Nop;
+                    instruction.Operand = null;
+                }
             }
-            catch { }
 
             if (count > 0)
                 context.Logger.Info(count + " Embedded assemblies dumped (Costura.Fody).");
-        }
-
-        private static string GetAssemblyName(byte[] data, bool fullName)
-        {
-            try
-            {
-                using var module = ModuleDefMD.Load(data);
-                if (fullName)
-                    return module.Assembly.FullName;
-                return module.Assembly.Name;
-            }
-            catch { return null; }
         }
     }
 }

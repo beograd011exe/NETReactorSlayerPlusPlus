@@ -100,6 +100,7 @@ namespace NETReactorSlayer.GUI.Dialogs
         public static DialogResult Show(string message, string title, MsgButtons buttons, MsgIcon icon, Form owner)
         {
             MessageBeep(0);
+            _buttonResult = DialogResult.None; // closed without a button: do not repeat the previous answer
             _msgBox = new MsgBox();
             _msgBox._lblMessage.Text = message;
             _msgBox._lblTitle.Text = title;

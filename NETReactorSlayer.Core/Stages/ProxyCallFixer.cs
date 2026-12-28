@@ -138,7 +138,8 @@ namespace NETReactorSlayer.Core.Stages
                         if (iMethod == null)
                             continue;
                         method.Body.Instructions[i].OpCode = OpCodes.Nop;
-                        method.Body.Instructions[i + 1] = Instruction.Create(opCpde, iMethod);
+                        method.Body.Instructions[i + 1].OpCode = opCpde;
+                        method.Body.Instructions[i + 1].Operand = iMethod;
                         method.Body.UpdateInstructionOffsets();
                         count++;
                         Cleaner.AddTypeToBeRemoved(field?.DeclaringType);

@@ -135,7 +135,7 @@ namespace NETReactorSlayer.Core
             SourcePath = Path.GetFullPath(path);
             SourceFileName = Path.GetFileNameWithoutExtension(path);
             SourceFileExt = Path.GetExtension(path);
-            SourceDir = Path.GetDirectoryName(path);
+            SourceDir = Path.GetDirectoryName(SourcePath);
             DestPath = Path.Combine(SourceDir, $"{SourceFileName}_Slayed{SourceFileExt}");
             DestFileName = $"{SourceFileName}_Slayed{SourceFileExt}";
             if (Profile && string.IsNullOrEmpty(ProfilePath))

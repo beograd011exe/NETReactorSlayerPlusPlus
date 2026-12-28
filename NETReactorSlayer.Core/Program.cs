@@ -65,7 +65,8 @@ namespace NETReactorSlayer.Core
                 return;
 
             Console.WriteLine("\r\n  Press any key to exit . . .");
-            Console.ReadKey();
+            if (!Console.IsInputRedirected)
+                Console.ReadKey();
         }
 
         private static bool CheckArguments(IReadOnlyList<string> args)

@@ -248,7 +248,9 @@ namespace NETReactorSlayer.Core.Stages
                     if (method.Body.Instructions[i].OpCode == OpCodes.Ldfld &&
                         method.Body.Instructions[i - 1].OpCode == OpCodes.Ldsfld)
                         method.Body.Instructions[i - 1].OpCode = OpCodes.Nop;
-                    method.Body.Instructions[i] = Instruction.CreateLdcI4(value);
+                    // In place: a branch may point at this very instruction.
+                    method.Body.Instructions[i].OpCode = OpCodes.Ldc_I4;
+                    method.Body.Instructions[i].Operand = value;
                     count++;
                 }
                 catch { }

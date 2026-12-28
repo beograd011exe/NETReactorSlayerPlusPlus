@@ -384,7 +384,8 @@ namespace NETReactorSlayer.Core.Virtualization
 
         /// <summary>
         ///     The array a slot reference writes to: the store method does <c>array[index] = value</c> with
-        ///     <c>stelem.ref</c>, where the array field belongs to the interpreter, not to the wrapper.
+        ///     <c>stelem.ref</c>, where the array field belongs to the interpreter, not to the wrapper. Some builds
+        ///     declare that field as object, others as an array.
         /// </summary>
         private static IField SlotArray(TypeDef type)
         {
@@ -400,7 +401,7 @@ namespace NETReactorSlayer.Core.Virtualization
                     for (var k = i - 1; k >= 0; k--)
                         if (code[k].OpCode.Code == Code.Ldfld && code[k].Operand is IField field &&
                             field.ResolveFieldDef()?.DeclaringType != type &&
-                            field.FieldSig?.Type.ElementType == ElementType.Object)
+                            field.FieldSig?.Type.ElementType is ElementType.Object or ElementType.SZArray)
                             return field;
                 }
             }

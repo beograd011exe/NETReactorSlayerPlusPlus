@@ -106,7 +106,7 @@ namespace NETReactorSlayer.Core.Stages
                 length = (from i in list
                     where i.OpCode != OpCodes.Nop
                     select i).Count() - 2;
-                return length == 1 && length == method.Parameters.Count - 1;
+                return length == 1 && method.Parameters.Count == 1 && list.First(i => i.OpCode != OpCodes.Nop).IsLdarg();
             }
 
             instructions.Add(new Instruction(list[index - 1].OpCode, list[index - 1].Operand));

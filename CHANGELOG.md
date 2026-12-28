@@ -1,6 +1,20 @@
 # CHANGELOG
 All releases are documented in this file.
 
+## Unreleased
+### :wrench: Changes:
+- Stack VM: corrected about 50 entries of the canonical opcode table, checked against the interpreter's own handlers. Wrong before: `ble` was restored as `bgt`, `bgt.un` as `bne.un`, `cgt` as a branch, `box` as `unbox.any`, `ldind.*` as `conv.*`, `initblk` as `cpblk`, and unsigned/unchecked variants were lost. Builds that shuffle the opcode numbers were only affected by the items below.
+- Stack VM: local slots get their real type (structs, `out`/`ref` targets, generic results, caught exceptions) instead of `object`. This fixes restored methods that crashed or could not be loaded; the 18 application methods of the 6.9 sample now pass PEVerify.
+- Stack VM: `castclass` and `constrained.` are restored; instance methods of structs and assemblies with a single virtualized method are found; stubs are matched by method token. Unresolvable tokens and strings are reported instead of written as null or empty.
+- Register VM: fixed typed conversions, by-ref `uint`/`bool`/`char`/`float`/`double` arguments, instance methods, primitive and generic return values, 64-bit shift counts, and jumps out of `try` blocks.
+- String recovery: fixed 64-bit shifts, 32-bit wrap-around of keys, and call sites reached by a jump.
+- Embedded assemblies are always written next to the target (names with `..` or a drive are reduced to the file name, and a relative input path no longer means the drive root). Resources are only removed once they were dumped.
+- Anti-tamper/anti-debug removal no longer touches methods with a return value it cannot replace.
+- Constant byte-array strings with a non-constant byte are left alone instead of being folded to a wrong string.
+- Type restoring: a parameter used as the object of a field access gets the type that owns the field, not the type of the field's value.
+- Renamer: restoring properties no longer fails on a `get_X` method that returns nothing.
+- GUI: "Unselect All" really turns renaming off (it turned it on); the CLI is found when the GUI is started from another folder; a failed run is reported as failed; the update check understands `v7.0.2` style tags; unexpected CLI output, empty logs and closing the window during a run no longer crash it.
+
 ## [v7.0.2 — NETReactorSlayer++](https://github.com/beograd011exe/NETReactorSlayerPlusPlus/compare/v7.0.1...v7.0.2)
 > December 28, 2026
 ### :sparkles: New:

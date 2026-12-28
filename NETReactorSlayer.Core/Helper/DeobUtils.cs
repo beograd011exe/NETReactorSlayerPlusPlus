@@ -36,6 +36,37 @@ namespace NETReactorSlayer.Core.Helper
                 module.Resources.Add(rsrc);
         }
 
+        /// <summary>
+        ///     Writes an embedded assembly next to the target. The name comes out of the (untrusted) target, so
+        ///     only its file name part counts: "..\\..\\x" must not leave the directory. Returns false when
+        ///     nothing was written.
+        /// </summary>
+        public static bool DumpAssembly(string directory, byte[] data, string fallbackName)
+        {
+            try
+            {
+                string name = null;
+                try
+                {
+                    using var module = ModuleDefMD.Load(data);
+                    name = module.Assembly.Name + ".dll";
+                }
+                catch { }
+
+                File.WriteAllBytes(Path.Combine(directory, SafeFileName(name ?? fallbackName)), data);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        internal static string SafeFileName(string name)
+        {
+            name = name.Substring(name.LastIndexOfAny(new[] { '/', '\\', ':' }) + 1);
+            foreach (var invalid in Path.GetInvalidFileNameChars())
+                name = name.Replace(invalid, '_');
+            return name.Trim('.', ' ').Length == 0 ? "_" : name;
+        }
+
         public static byte[] ReadModule(ModuleDef module) => ReadFile(module.Location);
 
         public static bool IsCode(short[] nativeCode, byte[] code)

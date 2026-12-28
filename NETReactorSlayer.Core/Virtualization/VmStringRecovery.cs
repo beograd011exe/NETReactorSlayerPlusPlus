@@ -226,26 +226,38 @@ namespace NETReactorSlayer.Core.Virtualization
         private static object CreateInstance(IlEmulator emulator, TypeDef type)
         {
             var ctor = type?.FindDefaultConstructor();
+            var instance = new EmulatedObject(type);
             if (ctor?.Body != null)
-                return emulator.Interpret(ctor, new EmulatedObject(type), Array.Empty<object>());
-            return new EmulatedObject(type);
+                emulator.Interpret(ctor, instance, Array.Empty<object>());
+            return instance;
         }
 
         private int InlineCallSites(ReaderCandidate candidate, byte[] table)
         {
             var count = 0;
+            Unresolved = 0;
             foreach (var method in _module.GetTypes().SelectMany(x => x.Methods).ToArray())
             {
                 if (!method.HasBody || !method.Body.HasInstructions)
                     continue;
                 var instructions = method.Body.Instructions;
+                HashSet<Instruction> targets = null;
                 for (var i = 1; i < instructions.Count; i++)
                 {
                     if (instructions[i].OpCode.Code != Code.Call || instructions[i].Operand is not IMethod called ||
                         called.ResolveMethodDef() != candidate.Reader)
                         continue;
 
-                    if (!TryEvaluateArgument(instructions, i, candidate, out var offset))
+                    // A jump into the expression or to the call brings a different key along.
+                    var start = FindExpressionStart(instructions, i);
+                    targets ??= new HashSet<Instruction>(instructions.SelectMany(x => x.Operand switch
+                    {
+                        Instruction target => new[] { target },
+                        IList<Instruction> list => list,
+                        _ => Array.Empty<Instruction>()
+                    }));
+                    if (Enumerable.Range(start + 1, i - start).Any(j => targets.Contains(instructions[j])) ||
+                        !TryEvaluateArgument(instructions, start, i, candidate, out var offset))
                     {
                         Unresolved++;
                         continue;
@@ -259,7 +271,6 @@ namespace NETReactorSlayer.Core.Virtualization
                     }
 
                     // Replace the argument expression and the call with a single ldstr.
-                    var start = FindExpressionStart(instructions, i);
                     for (var j = start; j < i; j++)
                     {
                         instructions[j].OpCode = OpCodes.Nop;
@@ -276,11 +287,10 @@ namespace NETReactorSlayer.Core.Virtualization
         }
 
         /// <summary>Evaluates the integer argument of the reader call.</summary>
-        private bool TryEvaluateArgument(IList<Instruction> instructions, int callIndex,
+        private static bool TryEvaluateArgument(IList<Instruction> instructions, int start, int callIndex,
             ReaderCandidate candidate, out int value)
         {
             value = 0;
-            var start = FindExpressionStart(instructions, callIndex);
             var stack = new Stack<object>();
 
             for (var i = start; i < callIndex; i++)
@@ -317,6 +327,8 @@ namespace NETReactorSlayer.Core.Virtualization
                             !candidate.Emulator.Statics.TryGetValue(fieldDef, out var staticValue) ||
                             staticValue == null)
                             return false;
+                        if (!IsInteger(staticValue) && staticValue is not EmulatedObject)
+                            return false;
                         stack.Push(staticValue);
                         break;
                     }
@@ -326,7 +338,7 @@ namespace NETReactorSlayer.Core.Virtualization
                             return false;
                         var fieldDef = field.ResolveFieldDef();
                         if (stack.Pop() is not EmulatedObject instance || fieldDef == null ||
-                            !instance.Fields.TryGetValue(fieldDef, out var fieldValue) || fieldValue == null)
+                            !instance.Fields.TryGetValue(fieldDef, out var fieldValue) || !IsInteger(fieldValue))
                             return false;
                         stack.Push(fieldValue);
                         break;
@@ -342,58 +354,77 @@ namespace NETReactorSlayer.Core.Virtualization
                     case Code.Shl:
                     case Code.Shr:
                     {
-                        if (stack.Count < 2)
+                        if (stack.Count < 2 || !IsInteger(stack.Peek()))
                             return false;
-                        var right = ToInt64(stack.Pop());
-                        var left = ToInt64(stack.Pop());
-                        stack.Push(instruction.OpCode.Code switch
+                        var rightValue = stack.Pop();
+                        if (!IsInteger(stack.Peek()))
+                            return false;
+                        var leftValue = stack.Pop();
+                        var right = ToInt64(rightValue);
+                        var left = ToInt64(leftValue);
+                        var isShift = instruction.OpCode.Code is Code.Shl or Code.Shr;
+                        if (instruction.OpCode.Code is Code.Div or Code.Rem && right is 0 or -1)
+                            return false;
+                        var result = instruction.OpCode.Code switch
                         {
                             Code.Xor => left ^ right,
                             Code.Add => unchecked(left + right),
                             Code.Sub => unchecked(left - right),
                             Code.Mul => unchecked(left * right),
-                            Code.Div => right == 0 ? 0 : left / right,
-                            Code.Rem => right == 0 ? 0 : left % right,
+                            Code.Div => left / right,
+                            Code.Rem => left % right,
                             Code.And => left & right,
                             Code.Or => left | right,
-                            Code.Shl => unchecked(left << (int)right),
-                            _ => unchecked(left >> (int)right)
-                        });
+                            Code.Shl => leftValue is long ? left << (int)right : (int)left << (int)right,
+                            _ => leftValue is long ? left >> (int)right : (int)left >> (int)right
+                        };
+                        // 32-bit unless an operand is 64-bit, as in IL: the wrap-around is part of the key.
+                        if (leftValue is long || rightValue is long && !isShift)
+                            stack.Push(result);
+                        else
+                            stack.Push(unchecked((int)result));
                         break;
                     }
                     case Code.Conv_I4:
                     case Code.Conv_I8:
                     case Code.Conv_U4:
-                        break;
                     case Code.Neg:
-                        stack.Push(unchecked(-ToInt64(stack.Pop())));
-                        break;
                     case Code.Not:
-                        stack.Push(~ToInt64(stack.Pop()));
+                    {
+                        if (stack.Count == 0 || !IsInteger(stack.Peek()))
+                            return false;
+                        var operand = stack.Pop();
+                        var wide = ToInt64(operand);
+                        if (instruction.OpCode.Code == Code.Neg)
+                            wide = unchecked(-wide);
+                        else if (instruction.OpCode.Code == Code.Not)
+                            wide = ~wide;
+                        if (instruction.OpCode.Code == Code.Conv_I8 ||
+                            operand is long && instruction.OpCode.Code is Code.Neg or Code.Not)
+                            stack.Push(wide);
+                        else
+                            stack.Push(unchecked((int)wide));
                         break;
+                    }
                     default:
                         return false;
                 }
             }
 
-            if (stack.Count != 1)
+            if (stack.Count != 1 || !IsInteger(stack.Peek()))
                 return false;
             value = unchecked((int)ToInt64(stack.Pop()));
             return true;
         }
 
+        private static bool IsInteger(object value) => value is int or long or uint or bool;
+
         private static long ToInt64(object value) => value switch
         {
             int i => i,
             long l => l,
-            uint u => u,
-            ulong ul => unchecked((long)ul),
-            byte b => b,
-            sbyte sb => sb,
-            short s => s,
-            ushort us => us,
-            bool flag => flag ? 1 : 0,
-            _ => throw new EmulationException($"cannot use {value?.GetType().Name} as an integer")
+            uint u => unchecked((int)u),
+            _ => (bool)value ? 1 : 0
         };
 
         /// <summary>

@@ -497,7 +497,7 @@ namespace NETReactorSlayer.Core.Stages
                 // ReSharper disable once InconsistentNaming
                 public static void Postfix(ref MethodBase __result)
                 {
-                    if (__result.DeclaringType != typeof(RuntimeMethodHandle))
+                    if (__result?.DeclaringType != typeof(RuntimeMethodHandle))
                         return;
                     __result = MethodToReplace ?? MethodBase.GetCurrentMethod();
                 }

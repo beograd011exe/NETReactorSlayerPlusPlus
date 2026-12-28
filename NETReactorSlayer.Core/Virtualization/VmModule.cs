@@ -234,6 +234,11 @@ namespace NETReactorSlayer.Core.Virtualization
                 {
                     reader.Position = offsets[i];
                     result.Methods.Add(ReadMethod(reader, result.OpTable, i));
+                    if (reader.Position != offsets[i] + sizes[i])
+                    {
+                        error = $"method #{i} takes {reader.Position - offsets[i]} byte(s), {sizes[i]} were declared";
+                        return false;
+                    }
                 }
 
                 reader.Position = baseOffset + (int)total;

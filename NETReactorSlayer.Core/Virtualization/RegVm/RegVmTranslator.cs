@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using dnlib.DotNet;
 using dnlib.DotNet.Emit;
+using dnlib.DotNet.Writer;
 
 namespace NETReactorSlayer.Core.Virtualization.RegVm
 {
@@ -21,11 +22,12 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
             if (program.ArgKinds == null)
                 throw new InvalidOperationException("VM program has no argument descriptors.");
             var argCount = program.ArgKinds.Length;
-            var formalCount = stub.MethodSig?.Params.Count ?? -1;
+            // Parameters includes the hidden 'this', which the VM receives like any other argument.
+            var formalCount = stub.MethodSig == null ? -1 : stub.Parameters.Count;
             if (stub.MethodSig == null || formalCount > argCount ||
                 (formalCount < argCount && stub.GenericParameters.Count == 0))
                 throw new InvalidOperationException(
-                    $"stub has {stub.MethodSig?.Params.Count} parameter(s), VM program expects {argCount}.");
+                    $"stub has {formalCount} parameter(s), VM program expects {argCount}.");
 
             var r = new Local(new SZArraySig(module.CorLibTypes.Int64));
             var obj = new Local(new SZArraySig(module.CorLibTypes.Object));
@@ -55,14 +57,19 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
             for (var i = 0; i < argCount; i++)
             {
                 var kind = program.ArgKinds[i];
-                if (kind == 1)
+                // 1 int, 4 long, 5 ulong, 6 sbyte, 7 byte, 8 short, 9 ushort, 10 uint, 11 bool, 12 char, 13 nint,
+                // 14 nuint, 15 float, 16 double. uint is sign extended (the VM does "(int)Convert.ToUInt32(x)")
+                // and both floating point types are kept as the bits of a double.
+                if (kind is 1 or >= 4 and <= 16)
                 {
                     var reg = program.LongArgRegs[longIdx++];
                     BeginStoreReg(c, r, reg);
                     c.Add(Instruction.Create(OpCodes.Ldarg, stub.Parameters[i]));
-                    if (stub.MethodSig.Params[i].ElementType != ElementType.I8 &&
-                        stub.MethodSig.Params[i].ElementType != ElementType.U8)
-                        c.Add(Instruction.Create(OpCodes.Conv_I8));
+                    if (kind is 15 or 16)
+                        c.Add(Instruction.Create(OpCodes.Call, BitConverterMethod(module, "DoubleToInt64Bits",
+                            module.CorLibTypes.Int64, module.CorLibTypes.Double)));
+                    else if (stub.Parameters[i].Type.ElementType is not (ElementType.I8 or ElementType.U8))
+                        c.Add(Instruction.Create(kind == 14 ? OpCodes.Conv_U8 : OpCodes.Conv_I8));
                     c.Add(Instruction.Create(OpCodes.Stelem_I8));
                 }
                 else if (kind == 2)
@@ -72,9 +79,11 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
                     EmitInt(c, slot);
                     if (i < stub.Parameters.Count)
                     {
+                        var type = stub.Parameters[i].Type;
+                        if (type.IsByRef)
+                            throw new InvalidOperationException($"argument {i} is a reference in an object slot.");
                         c.Add(Instruction.Create(OpCodes.Ldarg, stub.Parameters[i]));
-                        if (stub.MethodSig.Params[i].IsValueType)
-                            c.Add(Instruction.Create(OpCodes.Box, stub.MethodSig.Params[i].ToTypeDefOrRef()));
+                        EmitBox(c, type);
                     }
                     else if (i == stub.Parameters.Count && genericDefault != null)
                     {
@@ -94,24 +103,6 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
                 else if (kind == 3) // byref / out: accessed through the descriptor map
                 {
                     continue;
-                }
-                else if (kind == 4 || kind == 5) // long / ulong
-                {
-                    var reg = program.LongArgRegs[longIdx++];
-                    BeginStoreReg(c, r, reg);
-                    c.Add(Instruction.Create(OpCodes.Ldarg, stub.Parameters[i]));
-                    c.Add(Instruction.Create(OpCodes.Stelem_I8));
-                }
-                else if (kind == 16) // double
-                {
-                    var reg = program.LongArgRegs[longIdx++];
-                    BeginStoreReg(c, r, reg);
-                    c.Add(Instruction.Create(OpCodes.Ldarg, stub.Parameters[i]));
-                    var bc = new TypeRefUser(module, "System", "BitConverter", module.CorLibTypes.AssemblyRef);
-                    var d2l = new MemberRefUser(module, "DoubleToInt64Bits",
-                        MethodSig.CreateStatic(module.CorLibTypes.Int64, module.CorLibTypes.Double), bc);
-                    c.Add(Instruction.Create(OpCodes.Call, d2l));
-                    c.Add(Instruction.Create(OpCodes.Stelem_I8));
                 }
                 else
                 {
@@ -173,7 +164,7 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
                     descMap[slot] = new DescRef
                     {
                         IsByRef = true, Index = i,
-                        TypeEnum = TypeEnumOf(stub.MethodSig.Params[i])
+                        TypeEnum = TypeEnumOf(stub.Parameters[i].Type)
                     };
             }
             var ctx = new EmitContext
@@ -456,7 +447,53 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
             }
 
             EmitDefaultReturn(c, stub);
+            LeaveProtectedRegions(body);
+            if (!MaxStackCalculator.GetMaxStack(c, body.ExceptionHandlers, out var maxStack))
+                throw new InvalidOperationException("generated IL has an inconsistent evaluation stack.");
+            body.MaxStack = (ushort)Math.Min(ushort.MaxValue, Math.Max(8u, maxStack));
             return body;
+        }
+
+        /// <summary>
+        ///     The VM jumps in and out of its regions freely, IL does not: a jump out of a try or catch block has to
+        ///     be a leave, and nothing else may cross the boundary.
+        /// </summary>
+        internal static void LeaveProtectedRegions(CilBody body)
+        {
+            if (!body.HasExceptionHandlers)
+                return;
+            var code = body.Instructions;
+            var index = new Dictionary<Instruction, int>();
+            for (var i = 0; i < code.Count; i++)
+                index[code[i]] = i;
+            int At(Instruction instruction) => instruction == null ? code.Count : index[instruction];
+            var regions = body.ExceptionHandlers.SelectMany(x => new[]
+            {
+                (Start: At(x.TryStart), End: At(x.TryEnd), IsFinally: false),
+                (Start: At(x.HandlerStart), End: At(x.HandlerEnd),
+                    IsFinally: x.HandlerType is ExceptionHandlerType.Finally or ExceptionHandlerType.Fault)
+            }).ToList();
+
+            for (var i = 0; i < code.Count; i++)
+            {
+                var inside = regions.Where(x => i >= x.Start && i < x.End).ToList();
+                if (inside.Count == 0)
+                    continue;
+                if (code[i].OpCode.Code == Code.Ret)
+                    throw new InvalidOperationException("the VM program returns from inside a protected region.");
+                var targets = code[i].Operand switch
+                {
+                    Instruction target => new[] { At(target) },
+                    IList<Instruction> list => list.Select(At).ToArray(),
+                    _ => Array.Empty<int>()
+                };
+                var left = inside.Where(x => targets.Any(t => t < x.Start || t >= x.End)).ToList();
+                if (left.Count == 0 || code[i].OpCode.Code == Code.Leave)
+                    continue;
+                if (code[i].OpCode.Code != Code.Br || left.Any(x => x.IsFinally))
+                    throw new InvalidOperationException("the VM program jumps out of a protected region.");
+                code[i].OpCode = OpCodes.Leave;
+            }
         }
 
         private sealed class ExceptionPlan
@@ -574,15 +611,10 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
                         Type type = objs[frame.TypeSlot] as Type;
                         if (type == null && objs[frame.TypeSlot] is RuntimeTypeHandle h)
                             type = global::System.Type.GetTypeFromHandle(h);
-                        if (type != null)
-                        {
-                            var def = module.GetTypes().FirstOrDefault(t => t.FullName == type.FullName);
-                            if (def != null)
-                                return def;
-                            var ns = type.Namespace ?? string.Empty;
-                            var asmRef = module.CorLibTypes.AssemblyRef;
-                            return new TypeRefUser(module, ns, type.Name, asmRef);
-                        }
+                        if (type != null && FindType(module, type) is { } found)
+                            return found;
+                        if (type != null && type.Assembly == typeof(object).Assembly && !type.IsNested)
+                            return new TypeRefUser(module, type.Namespace, type.Name, module.CorLibTypes.AssemblyRef);
                     }
                     throw new InvalidOperationException(
                         $"VM catch type slot {frame.TypeSlot} could not be resolved.");
@@ -722,22 +754,7 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
 
         private static bool TryEmitType(EmitContext ctx, int slot, Type type, object value)
         {
-            ITypeDefOrRef token = null;
-            foreach (var t in ctx.Module.GetTypes())
-                if (t.FullName == type.FullName)
-                {
-                    token = t;
-                    break;
-                }
-
-            if (token == null)
-                foreach (var t in ctx.Module.GetTypeRefs())
-                    if (t.FullName == type.FullName)
-                    {
-                        token = t;
-                        break;
-                    }
-
+            var token = FindType(ctx.Module, type);
             if (token == null)
                 return false;
 
@@ -761,6 +778,20 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
 
             c.Add(Instruction.Create(OpCodes.Stelem_Ref));
             return true;
+        }
+
+        private static ITypeDefOrRef FindType(ModuleDef module, Type type)
+        {
+            var name = type.FullName?.Replace('+', '/'); // reflection and dnlib separate nested types differently
+            return module.GetTypes().FirstOrDefault(x => x.FullName == name) ??
+                   (ITypeDefOrRef)module.GetTypeRefs().FirstOrDefault(x => x.FullName == name);
+        }
+
+        /// <summary>Object slots hold references: a value (or a T that can be one) has to be boxed.</summary>
+        private static void EmitBox(IList<Instruction> c, TypeSig type)
+        {
+            if (type.IsValueType || type.IsGenericParameter)
+                c.Add(Instruction.Create(OpCodes.Box, type.ToTypeDefOrRef()));
         }
 
         // ---- callbacks (Class27 / Class41) -----------------------------------------------------------------
@@ -817,6 +848,7 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
             c.Add(Instruction.Create(OpCodes.Ldloc, ctx.Obj));
             EmitInt(c, ins.A);
             c.Add(Instruction.Create(OpCodes.Call, target));
+            EmitBox(c, target.MethodSig.RetType);
             c.Add(Instruction.Create(OpCodes.Stelem_Ref));
         }
 
@@ -880,7 +912,7 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
                     continue;
                 if (p.Count != (isSet ? 4 : 3))
                     continue;
-                if (p[0].ElementType != ElementType.Class && p[0].ElementType != ElementType.Object)
+                if (p[0].FullName is not ("System.Array" or "System.Object"))
                     continue;
                 if (p[1].ElementType != ElementType.I4)
                     continue;
@@ -933,7 +965,9 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
 
         private static void EmitConstant(IList<Instruction> c, RegVmProgram program, int index)
         {
-            var value = index >= 0 && index < program.Constants.Length ? program.Constants[index] : null;
+            if (program.Constants == null || index < 0 || index >= program.Constants.Length)
+                throw new InvalidOperationException($"constant {index} does not exist.");
+            var value = program.Constants[index];
             switch (value)
             {
                 case null: c.Add(Instruction.Create(OpCodes.Ldnull)); break;
@@ -983,26 +1017,43 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
                 case ElementType.R4: return 9;
                 case ElementType.R8: return 13;
                 case ElementType.Boolean: return 12;
+                case ElementType.Char: return 4;
                 default: return 11;
             }
         }
 
-        private static void EmitNormalizeType(IList<Instruction> c, int typeEnum)
+        /// <summary>The VM's typed conversion: truncate to the type, then widen back to the 64-bit register.</summary>
+        private static void EmitNormalizeType(IList<Instruction> c, ModuleDef module, int typeEnum)
         {
             switch (typeEnum)
             {
-                case 11:
+                case 0: c.Add(Instruction.Create(OpCodes.Conv_I1)); break;
+                case 4:
+                case 14: c.Add(Instruction.Create(OpCodes.Conv_U2)); break;
+                case 5: c.Add(Instruction.Create(OpCodes.Conv_I2)); break;
                 case 7:
-                case 5:
-                case 14:
-                case 0:
-                case 15:
+                case 11: c.Add(Instruction.Create(OpCodes.Conv_I4)); break;
+                case 9:
+                    c.Add(Instruction.Create(OpCodes.Call, BitConverterMethod(module, "Int64BitsToDouble",
+                        module.CorLibTypes.Double, module.CorLibTypes.Int64)));
+                    c.Add(Instruction.Create(OpCodes.Conv_R4));
+                    c.Add(Instruction.Create(OpCodes.Call, BitConverterMethod(module, "DoubleToInt64Bits",
+                        module.CorLibTypes.Int64, module.CorLibTypes.Double)));
+                    return;
                 case 12:
-                    c.Add(Instruction.Create(OpCodes.Conv_I4));
-                    c.Add(Instruction.Create(OpCodes.Conv_I8));
+                    c.Add(Instruction.Create(OpCodes.Conv_U1));
+                    c.Add(Instruction.Create(OpCodes.Ldc_I4_0));
+                    c.Add(Instruction.Create(OpCodes.Cgt_Un));
                     break;
+                case 15: c.Add(Instruction.Create(OpCodes.Conv_U1)); break;
+                default: return;
             }
+
+            c.Add(Instruction.Create(OpCodes.Conv_I8));
         }
+
+        private static ElementType ByRefElement(EmitContext ctx, DescRef d) =>
+            (ctx.Stub.Parameters[d.Index].Type as ByRefSig)?.Next.ElementType ?? ElementType.End;
 
         private static void EmitDescRead(EmitContext ctx, int descSlot, int destReg)
         {
@@ -1012,23 +1063,25 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
             BeginStoreReg(c, ctx.R, destReg);
             if (d.IsByRef)
             {
-                var ps = ctx.Stub.MethodSig.Params[d.Index];
-                var elem = ps is ByRefSig br ? br.Next : ps;
+                var element = ByRefElement(ctx, d);
                 c.Add(Instruction.Create(OpCodes.Ldarg, ctx.Stub.Parameters[d.Index]));
-                switch (elem.ElementType)
+                c.Add(Instruction.Create(element switch
                 {
-                    case ElementType.I4: c.Add(Instruction.Create(OpCodes.Ldind_I4)); break;
-                    case ElementType.I8: c.Add(Instruction.Create(OpCodes.Ldind_I8)); break;
-                    case ElementType.U1: c.Add(Instruction.Create(OpCodes.Ldind_U1)); break;
-                    case ElementType.I1: c.Add(Instruction.Create(OpCodes.Ldind_I1)); break;
-                    case ElementType.U2: c.Add(Instruction.Create(OpCodes.Ldind_U2)); break;
-                    case ElementType.I2: c.Add(Instruction.Create(OpCodes.Ldind_I2)); break;
-                    case ElementType.R4: c.Add(Instruction.Create(OpCodes.Ldind_R4)); c.Add(Instruction.Create(OpCodes.Conv_I8)); break;
-                    default:
-                        c.Add(Instruction.Create(OpCodes.Ldobj, elem.ToTypeDefOrRef()));
-                        break;
-                }
-                c.Add(Instruction.Create(OpCodes.Conv_I8));
+                    ElementType.I4 or ElementType.U4 => OpCodes.Ldind_I4, // the VM sign extends uint
+                    ElementType.I8 or ElementType.U8 => OpCodes.Ldind_I8,
+                    ElementType.U1 or ElementType.Boolean => OpCodes.Ldind_U1,
+                    ElementType.I1 => OpCodes.Ldind_I1,
+                    ElementType.U2 or ElementType.Char => OpCodes.Ldind_U2,
+                    ElementType.I2 => OpCodes.Ldind_I2,
+                    ElementType.R4 => OpCodes.Ldind_R4,
+                    ElementType.R8 => OpCodes.Ldind_R8,
+                    _ => throw new InvalidOperationException($"unsupported by-ref argument type {element}.")
+                }));
+                if (element is ElementType.R4 or ElementType.R8)
+                    c.Add(Instruction.Create(OpCodes.Call, BitConverterMethod(ctx.Module, "DoubleToInt64Bits",
+                        ctx.Module.CorLibTypes.Int64, ctx.Module.CorLibTypes.Double)));
+                else if (element is not (ElementType.I8 or ElementType.U8))
+                    c.Add(Instruction.Create(OpCodes.Conv_I8));
             }
             else
             {
@@ -1044,25 +1097,29 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
                 throw new InvalidOperationException($"descriptor slot {ins.B} is not defined.");
             BeginStoreReg(c, ctx.R, ins.A);
             LoadReg(c, ctx.R, ins.C);
-            EmitNormalizeType(c, d.TypeEnum);
+            EmitNormalizeType(c, ctx.Module, d.TypeEnum);
             c.Add(Instruction.Create(OpCodes.Stelem_I8));
             // write the converted value back through the descriptor
             if (d.IsByRef)
             {
-                var ps = ctx.Stub.MethodSig.Params[d.Index];
-                var elem = ps is ByRefSig br ? br.Next : ps;
+                var element = ByRefElement(ctx, d);
                 c.Add(Instruction.Create(OpCodes.Ldarg, ctx.Stub.Parameters[d.Index]));
                 LoadReg(c, ctx.R, ins.A);
-                switch (elem.ElementType)
+                if (element is ElementType.R4 or ElementType.R8)
+                    c.Add(Instruction.Create(OpCodes.Call, BitConverterMethod(ctx.Module, "Int64BitsToDouble",
+                        ctx.Module.CorLibTypes.Double, ctx.Module.CorLibTypes.Int64)));
+                else if (element is not (ElementType.I8 or ElementType.U8))
+                    c.Add(Instruction.Create(OpCodes.Conv_I4));
+                c.Add(Instruction.Create(element switch
                 {
-                    case ElementType.I4: c.Add(Instruction.Create(OpCodes.Conv_I4)); c.Add(Instruction.Create(OpCodes.Stind_I4)); break;
-                    case ElementType.I8: c.Add(Instruction.Create(OpCodes.Stind_I8)); break;
-                    case ElementType.U1: c.Add(Instruction.Create(OpCodes.Conv_U1)); c.Add(Instruction.Create(OpCodes.Stind_I1)); break;
-                    case ElementType.I1: c.Add(Instruction.Create(OpCodes.Conv_I1)); c.Add(Instruction.Create(OpCodes.Stind_I1)); break;
-                    case ElementType.U2: c.Add(Instruction.Create(OpCodes.Conv_U2)); c.Add(Instruction.Create(OpCodes.Stind_I2)); break;
-                    case ElementType.I2: c.Add(Instruction.Create(OpCodes.Conv_I2)); c.Add(Instruction.Create(OpCodes.Stind_I2)); break;
-                    default: c.Add(Instruction.Create(OpCodes.Stobj, elem.ToTypeDefOrRef())); break;
-                }
+                    ElementType.I4 or ElementType.U4 => OpCodes.Stind_I4,
+                    ElementType.I8 or ElementType.U8 => OpCodes.Stind_I8,
+                    ElementType.U1 or ElementType.I1 or ElementType.Boolean => OpCodes.Stind_I1,
+                    ElementType.U2 or ElementType.I2 or ElementType.Char => OpCodes.Stind_I2,
+                    ElementType.R4 => OpCodes.Stind_R4,
+                    ElementType.R8 => OpCodes.Stind_R8,
+                    _ => throw new InvalidOperationException($"unsupported by-ref argument type {element}.")
+                }));
             }
             else
             {
@@ -1075,40 +1132,31 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
         private static void EmitReturnObject(EmitContext ctx, MethodDef stub, int objSlot)
         {
             var c = ctx.Body.Instructions;
-            c.Add(Instruction.Create(OpCodes.Ldloc, ctx.Obj));
-            EmitInt(c, objSlot);
-            c.Add(Instruction.Create(OpCodes.Ldelem_Ref));
             var ret = stub.MethodSig.RetType;
-            if (ret.ElementType == ElementType.Void)
+            if (ret.ElementType != ElementType.Void)
             {
-                c.Add(Instruction.Create(OpCodes.Pop));
-                c.Add(Instruction.Create(OpCodes.Ret));
-                return;
-            }
-
-            if (ret is TypeDefOrRefSig tdr)
-            {
-                if (ret.ElementType == ElementType.ValueType || ret.ElementType == ElementType.Var || ret.ElementType == ElementType.MVar)
-                    c.Add(Instruction.Create(OpCodes.Unbox_Any, tdr.TypeDefOrRef));
-                else if (ret.ElementType != ElementType.Object)
-                    c.Add(Instruction.Create(OpCodes.Castclass, tdr.TypeDefOrRef));
+                c.Add(Instruction.Create(OpCodes.Ldloc, ctx.Obj));
+                EmitInt(c, objSlot);
+                c.Add(Instruction.Create(OpCodes.Ldelem_Ref));
+                if (ret.ElementType != ElementType.Object) // castclass for a reference type, unbox + load otherwise
+                    c.Add(Instruction.Create(OpCodes.Unbox_Any, ret.ToTypeDefOrRef()));
             }
 
             c.Add(Instruction.Create(OpCodes.Ret));
         }
 
-        private static MemberRefUser BitConverterMethod(EmitContext ctx, string name, TypeSig ret, TypeSig arg)
+        private static MemberRefUser BitConverterMethod(ModuleDef module, string name, TypeSig ret, TypeSig arg)
         {
-            var bc = new TypeRefUser(ctx.Module, "System", "BitConverter", ctx.Module.CorLibTypes.AssemblyRef);
-            return new MemberRefUser(ctx.Module, name, MethodSig.CreateStatic(ret, arg), bc);
+            var bc = new TypeRefUser(module, "System", "BitConverter", module.CorLibTypes.AssemblyRef);
+            return new MemberRefUser(module, name, MethodSig.CreateStatic(ret, arg), bc);
         }
 
         private static void EmitF64(EmitContext ctx, RegVmInsn ins, RegVmRole role)
         {
             var c = ctx.Body.Instructions;
-            var toDouble = BitConverterMethod(ctx, "Int64BitsToDouble", ctx.Module.CorLibTypes.Double,
+            var toDouble = BitConverterMethod(ctx.Module, "Int64BitsToDouble", ctx.Module.CorLibTypes.Double,
                 ctx.Module.CorLibTypes.Int64);
-            var fromDouble = BitConverterMethod(ctx, "DoubleToInt64Bits", ctx.Module.CorLibTypes.Int64,
+            var fromDouble = BitConverterMethod(ctx.Module, "DoubleToInt64Bits", ctx.Module.CorLibTypes.Int64,
                 ctx.Module.CorLibTypes.Double);
             BeginStoreReg(c, ctx.R, ins.A);
             LoadReg(c, ctx.R, ins.B);
@@ -1131,9 +1179,7 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
             EmitInt(c, ins.A);
             LoadReg(c, ctx.R, ins.B);
             c.Add(Instruction.Create(OpCodes.Call, target));
-            if (target.MethodSig.RetType.ElementType != ElementType.Object &&
-                target.MethodSig.RetType.ElementType != ElementType.String)
-                c.Add(Instruction.Create(OpCodes.Castclass, ctx.Module.CorLibTypes.Object.TypeDefOrRef));
+            EmitBox(c, target.MethodSig.RetType);
             c.Add(Instruction.Create(OpCodes.Stelem_Ref));
         }
 
@@ -1170,10 +1216,15 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
 
         private static void EmitDefaultReturn(IList<Instruction> c, MethodDef stub)
         {
+            // Only a program that can run past its last instruction needs one.
+            if (c[c.Count - 1].OpCode.FlowControl is FlowControl.Branch or FlowControl.Return or FlowControl.Throw)
+                return;
             var ret = stub.MethodSig.RetType;
             if (ret.ElementType != ElementType.Void)
             {
-                if (ret.ElementType == ElementType.I8 || ret.ElementType == ElementType.U8)
+                if (!ret.IsValueType)
+                    c.Add(Instruction.Create(OpCodes.Ldnull));
+                else if (ret.ElementType == ElementType.I8 || ret.ElementType == ElementType.U8)
                     c.Add(Instruction.Create(OpCodes.Ldc_I8, 0L));
                 else
                     c.Add(Instruction.Create(OpCodes.Ldc_I4_0));
@@ -1370,21 +1421,21 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
                                 {
                                     LoadReg(c, ctx.R, ax);
                                     LoadReg(c, ctx.R, ay);
-                                    c.Add(Instruction.Create(BinaryOpcode(op1)));
+                                    EmitOperator(c, op1, is64);
                                     LoadReg(c, ctx.R, az);
                                     LoadReg(c, ctx.R, w4);
-                                    c.Add(Instruction.Create(BinaryOpcode(op2)));
+                                    EmitOperator(c, op2, is64);
                                 }
                                 else
                                 {
                                     LoadReg(c, ctx.R, az);
                                     LoadReg(c, ctx.R, w4);
-                                    c.Add(Instruction.Create(BinaryOpcode(op2)));
+                                    EmitOperator(c, op2, is64);
                                     LoadReg(c, ctx.R, ax);
                                     LoadReg(c, ctx.R, ay);
-                                    c.Add(Instruction.Create(BinaryOpcode(op1)));
+                                    EmitOperator(c, op1, is64);
                                 }
-                                c.Add(Instruction.Create(BinaryOpcode(op3)));
+                                EmitOperator(c, op3, is64);
                             }
                             else
                             {
@@ -1392,21 +1443,21 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
                                 {
                                     LoadReg32(c, ctx.R, ax);
                                     LoadReg32(c, ctx.R, ay);
-                                    c.Add(Instruction.Create(BinaryOpcode(op1)));
+                                    EmitOperator(c, op1, is64);
                                     LoadReg32(c, ctx.R, az);
                                     LoadReg32(c, ctx.R, w4);
-                                    c.Add(Instruction.Create(BinaryOpcode(op2)));
+                                    EmitOperator(c, op2, is64);
                                 }
                                 else
                                 {
                                     LoadReg32(c, ctx.R, az);
                                     LoadReg32(c, ctx.R, w4);
-                                    c.Add(Instruction.Create(BinaryOpcode(op2)));
+                                    EmitOperator(c, op2, is64);
                                     LoadReg32(c, ctx.R, ax);
                                     LoadReg32(c, ctx.R, ay);
-                                    c.Add(Instruction.Create(BinaryOpcode(op1)));
+                                    EmitOperator(c, op1, is64);
                                 }
-                                c.Add(Instruction.Create(BinaryOpcode(op3)));
+                                EmitOperator(c, op3, is64);
                                 c.Add(Instruction.Create(OpCodes.Conv_I8));
                             }
                         }
@@ -1417,11 +1468,11 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
                             if (inv) LoadReg(c, ctx.R, az);
                             LoadReg(c, ctx.R, ax);
                             LoadReg(c, ctx.R, ay);
-                            c.Add(Instruction.Create(BinaryOpcode(op1)));
+                            EmitOperator(c, op1, is64);
                             if (!inv) LoadReg(c, ctx.R, az);
-                            c.Add(Instruction.Create(BinaryOpcode(op2)));
+                            EmitOperator(c, op2, is64);
                             if (!b21) LoadReg(c, ctx.R, aw);
-                            c.Add(Instruction.Create(BinaryOpcode(op3)));
+                            EmitOperator(c, op3, is64);
                         }
                         else
                         {
@@ -1429,11 +1480,11 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
                             if (inv) LoadReg32(c, ctx.R, az);
                             LoadReg32(c, ctx.R, ax);
                             LoadReg32(c, ctx.R, ay);
-                            c.Add(Instruction.Create(BinaryOpcode(op1)));
+                            EmitOperator(c, op1, is64);
                             if (!inv) LoadReg32(c, ctx.R, az);
-                            c.Add(Instruction.Create(BinaryOpcode(op2)));
+                            EmitOperator(c, op2, is64);
                             if (!b21) LoadReg32(c, ctx.R, aw);
-                            c.Add(Instruction.Create(BinaryOpcode(op3)));
+                            EmitOperator(c, op3, is64);
                             c.Add(Instruction.Create(OpCodes.Conv_I8));
                         }
 
@@ -1451,16 +1502,16 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
                                 LoadReg(c, ctx.R, az);
                                 LoadReg(c, ctx.R, ax);
                                 LoadReg(c, ctx.R, ay);
-                                c.Add(Instruction.Create(BinaryOpcode(op1)));
-                                c.Add(Instruction.Create(BinaryOpcode(op2)));
+                                EmitOperator(c, op1, is64);
+                                EmitOperator(c, op2, is64);
                             }
                             else
                             {
                                 LoadReg(c, ctx.R, ax);
                                 LoadReg(c, ctx.R, ay);
-                                c.Add(Instruction.Create(BinaryOpcode(op1)));
+                                EmitOperator(c, op1, is64);
                                 LoadReg(c, ctx.R, az);
-                                c.Add(Instruction.Create(BinaryOpcode(op2)));
+                                EmitOperator(c, op2, is64);
                             }
                         }
                         else
@@ -1470,16 +1521,16 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
                                 LoadReg32(c, ctx.R, az);
                                 LoadReg32(c, ctx.R, ax);
                                 LoadReg32(c, ctx.R, ay);
-                                c.Add(Instruction.Create(BinaryOpcode(op1)));
-                                c.Add(Instruction.Create(BinaryOpcode(op2)));
+                                EmitOperator(c, op1, is64);
+                                EmitOperator(c, op2, is64);
                             }
                             else
                             {
                                 LoadReg32(c, ctx.R, ax);
                                 LoadReg32(c, ctx.R, ay);
-                                c.Add(Instruction.Create(BinaryOpcode(op1)));
+                                EmitOperator(c, op1, is64);
                                 LoadReg32(c, ctx.R, az);
-                                c.Add(Instruction.Create(BinaryOpcode(op2)));
+                                EmitOperator(c, op2, is64);
                             }
 
                             c.Add(Instruction.Create(OpCodes.Conv_I8));
@@ -1528,7 +1579,7 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
                                 LoadReg(c, ctx.R, y);
                             }
 
-                            c.Add(Instruction.Create(BinaryOpcode(op2)));
+                            EmitOperator(c, op2, is64);
                         }
                         else
                         {
@@ -1545,7 +1596,7 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
                                 LoadReg32(c, ctx.R, y);
                             }
 
-                            c.Add(Instruction.Create(BinaryOpcode(op2)));
+                            EmitOperator(c, op2, is64);
                             c.Add(Instruction.Create(OpCodes.Conv_I8));
                         }
 
@@ -1575,12 +1626,8 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
             if (is64)
             {
                 LoadReg(c, r, x);
-                // IL shift instructions take an int32 shift count even for 64-bit values
-                if (op >= 6 && op <= 8)
-                    LoadReg32(c, r, y);
-                else
-                    LoadReg(c, r, y);
-                c.Add(Instruction.Create(BinaryOpcode(op)));
+                LoadReg(c, r, y);
+                EmitOperator(c, op, true);
             }
             else
             {
@@ -1607,6 +1654,14 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
         }
 
         private static OpCode UnaryOpcode(int op) => op == 1 ? OpCodes.Not : OpCodes.Neg;
+
+        private static void EmitOperator(IList<Instruction> c, int op, bool is64)
+        {
+            // IL shift instructions take an int32 shift count even for 64-bit values
+            if (is64 && op is >= 6 and <= 8)
+                c.Add(Instruction.Create(OpCodes.Conv_I4));
+            c.Add(Instruction.Create(BinaryOpcode(op)));
+        }
 
         private static OpCode BinaryOpcode(int op)
         {

@@ -670,21 +670,16 @@ namespace NETReactorSlayer.Core.Helper
                 if (slotIndex < 0 || valueIndex < 0)
                     return null;
 
-                if (!instrs[valueIndex].IsLdcI4() ||
-                    instrs[valueIndex].OpCode == OpCodes.Ldc_I4_M1)
-                    continue;
-
-                if (!instrs[slotIndex].IsLdcI4() ||
-                    instrs[slotIndex].OpCode == OpCodes.Ldc_I4_M1)
-                    continue;
+                // One byte that is not a constant makes the whole string unknown.
+                if (!instrs[valueIndex].IsLdcI4() || !instrs[slotIndex].IsLdcI4())
+                    return null;
 
                 int slot = instrs[slotIndex].GetLdcI4Value();
 
                 if (slot < 0 || slot >= values.Length)
                     return null;
 
-                values[slot] = (byte)instrs[valueIndex].GetLdcI4Value();
-                
+                values[slot] = unchecked((byte)instrs[valueIndex].GetLdcI4Value());
                 assigned[slot] = true;
             }
 
@@ -833,8 +828,7 @@ namespace NETReactorSlayer.Core.Helper
                                 }
                             }
 
-
-
+                            break; // only the last store before the use counts; the local may be reused
                         }
                     }
                 }

@@ -754,7 +754,7 @@ namespace NETReactorSlayer.Core.Stages
         {
             if (type == null)
                 return 0;
-            var fullName = type.FullName;
+            var fullName = type.FullName?.Replace('+', '/'); // dnlib's separator for nested types
             foreach (var typeRef in Context.Module.GetTypeRefs())
                 if (typeRef.FullName == fullName)
                     return typeRef.MDToken.Raw;

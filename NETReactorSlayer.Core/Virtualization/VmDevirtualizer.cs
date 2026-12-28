@@ -16,6 +16,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using de4dot.blocks;
 using dnlib.DotNet;
 using dnlib.DotNet.Emit;
 using dnlib.DotNet.Writer;
@@ -31,6 +32,7 @@ namespace NETReactorSlayer.Core.Virtualization
     {
         private readonly ModuleDefMD _module;
         private readonly VmModule _vm;
+        private GenericParamContext _genericContext;
 
         public VmDevirtualizer(ModuleDefMD module, VmModule vm)
         {
@@ -47,33 +49,59 @@ namespace NETReactorSlayer.Core.Virtualization
                 throw new VirtualizationException($"VM method index {vmIndex} is out of range (0..{_vm.Methods.Count - 1})");
 
             var vmMethod = _vm.Methods[vmIndex];
+            _genericContext = GenericParamContext.Create(target);
+
+            // Slots that are not primitives are declared as object, whatever they hold (a byte[], a DateTime).
+            // Each pass reports what the code puts into them; typing one slot can reveal the type of the next.
+            var locals = vmMethod.Locals.Select(DecodeLocalType).ToArray();
+            while (true)
+            {
+                var body = TranslateBody(vmIndex, vmMethod, target, locals, out var evidence);
+                if (!InferLocalTypes(locals, evidence))
+                    return body;
+            }
+        }
+
+        private CilBody TranslateBody(int vmIndex, VmMethod vmMethod, MethodDef target, TypeSig[] locals,
+            out List<TypeSig>[] evidence)
+        {
             var body = new CilBody { InitLocals = true };
-
-            foreach (var encoded in vmMethod.Locals)
-                body.Variables.Add(new Local(DecodeLocalType(encoded)));
-
-            InferLocalTypes(vmMethod, body);
+            foreach (var type in locals)
+                body.Variables.Add(new Local(type));
 
             var code = new List<Instruction>();
             var labels = new Dictionary<int, Instruction>();
-            var stack = new Stack<TypeSig>();
             var pendingBranches = new List<(Instruction Instruction, int Target)>();
             var pendingSwitches = new List<(Instruction Instruction, int[] Targets)>();
 
-            // The VM is type erased: locals are declared as object even when they really hold a byte[],
-            // and constants are pushed as ints even when they end up in an object slot. Track the last
-            // value stored into each local so element types and boxing can be recovered, and box where
-            // a value type is written into a reference typed location (the VM boxes implicitly).
-            var concrete = new TypeSig[body.Variables.Count];
+            // Types on the evaluation stack; null is "unknown". They decide element types, boxing and which
+            // stind to use, so they follow the control flow: a block after a br/ret starts with what its
+            // predecessors left on the stack, a handler with the exception object.
+            var stack = new Stack<TypeSig>();
+            var entryStacks = new Dictionary<int, TypeSig[]>();
+            var handlerStacks = new Dictionary<int, TypeSig[]>();
+            var reachable = true;
+            foreach (var handler in vmMethod.Handlers)
+            {
+                handlerStacks[handler.HandlerStart] = handler.Kind switch
+                {
+                    0 => new[] { TypeSigOf(ResolveType(handler.Extra)) },
+                    1 => new TypeSig[] { _module.CorLibTypes.Object },
+                    _ => Array.Empty<TypeSig>()
+                };
+                if (handler.Kind == 1)
+                    handlerStacks[handler.Extra] = new TypeSig[] { _module.CorLibTypes.Object };
+            }
+
+            // Last value stored into each local: array element types survive even in a slot that stays object.
+            var concrete = new TypeSig[locals.Length];
+            var addressOf = new Dictionary<TypeSig, int>();
+            var stored = new List<TypeSig>[locals.Length];
+            evidence = stored;
 
             void Push(TypeSig type) => stack.Push(type);
 
-            TypeSig Pop()
-            {
-                if (stack.Count == 0)
-                    return null;
-                return stack.Pop();
-            }
+            TypeSig Pop() => stack.Count == 0 ? null : stack.Pop();
 
             Instruction Emit(OpCode opCode, object operand = null)
             {
@@ -82,56 +110,59 @@ namespace NETReactorSlayer.Core.Virtualization
                 return instruction;
             }
 
-            /// <summary>Emits a box when a value type is stored into a reference typed location.</summary>
-            void Coerce(TypeSig value, TypeSig target)
-            {
-                if (value == null || target == null)
-                    return;
-                if (!value.IsValueType || target.IsValueType)
-                    return;
+            void Note(int local, TypeSig type) => (stored[local] ??= new List<TypeSig>()).Add(type);
 
-                var typeDefOrRef = value.ToTypeDefOrRef();
-                if (typeDefOrRef != null)
-                    Emit(OpCodes.Box, typeDefOrRef);
+            // The address of a local tells its type when it is used as the address of a T.
+            void NotePointee(TypeSig address, TypeSig type)
+            {
+                if (address != null && type != null && !type.ContainsGenericParameter &&
+                    addressOf.TryGetValue(address, out var local))
+                    Note(local, type);
             }
 
-            void Binary(OpCode opCode)
+            void NoteInstance(TypeSig instance, IMemberRef member)
             {
-                Pop();
-                Pop();
-                Emit(opCode);
-                Push(null);
+                if (TypeSigOf(member.DeclaringType) is { IsValueType: true } type)
+                    NotePointee(instance, type);
             }
 
-            void ComparePush(OpCode opCode)
+            // Emits a box when a value type is stored into a reference typed location.
+            void Coerce(TypeSig value, TypeSig location)
             {
-                Pop();
-                Pop();
-                Emit(opCode);
-                Push(_module.CorLibTypes.Boolean);
+                if (value is { IsValueType: true } && location != null &&
+                    (location.ElementType is ElementType.Object or ElementType.Class ||
+                     location.IsGenericInstanceType && !location.IsValueType))
+                    Emit(OpCodes.Box, value.ToTypeDefOrRef());
             }
 
-            void Branch(OpCode opCode, int target)
+            void Flow(int index)
             {
-                if (opCode.Code is Code.Blt or Code.Ble or Code.Bgt or Code.Bge or Code.Beq or Code.Bne_Un)
-                {
-                    Pop();
-                    Pop();
-                }
-                else if (opCode.Code is Code.Brtrue or Code.Brfalse)
-                {
-                    Pop();
-                }
+                if (!entryStacks.ContainsKey(index))
+                    entryStacks[index] = stack.ToArray();
+            }
 
-                pendingBranches.Add((Emit(opCode), target));
+            void Branch(OpCode opCode, int index)
+            {
+                Flow(index);
+                pendingBranches.Add((Emit(opCode), index));
             }
 
             foreach (var instruction in vmMethod.Instructions)
             {
                 var startIndex = code.Count;
-                if (instruction.Direct != null)
+                if (handlerStacks.TryGetValue(instruction.Index, out var entry))
+                    stack = new Stack<TypeSig>(entry);
+                else if (!reachable)
+                    stack = entryStacks.TryGetValue(instruction.Index, out entry)
+                        ? new Stack<TypeSig>(Enumerable.Reverse(entry))
+                        : new Stack<TypeSig>();
+                else if (entryStacks.TryGetValue(instruction.Index, out entry) && entry.Length == stack.Count)
+                    stack = new Stack<TypeSig>(stack.Zip(entry, Merge).Reverse());
+                reachable = true;
+
+                if ((instruction.Direct ?? VmOps.Direct(instruction.Op)) is { } direct)
                 {
-                    TranslateDirect(instruction);
+                    TranslateDirect(instruction, direct);
                     labels[instruction.Index] = code[startIndex];
                     continue;
                 }
@@ -139,19 +170,19 @@ namespace NETReactorSlayer.Core.Virtualization
                 switch (instruction.Op)
                 {
                     case 166: // ldc.i4
-                        Emit(OpCodes.Ldc_I4, instruction.Operand is int i4 ? i4 : 0);
+                        Emit(OpCodes.Ldc_I4, Constant<int>(instruction));
                         Push(_module.CorLibTypes.Int32);
                         break;
                     case 63: // ldc.i8
-                        Emit(OpCodes.Ldc_I8, instruction.Operand is long i8 ? i8 : 0L);
+                        Emit(OpCodes.Ldc_I8, Constant<long>(instruction));
                         Push(_module.CorLibTypes.Int64);
                         break;
                     case 78: // ldc.r4
-                        Emit(OpCodes.Ldc_R4, instruction.Operand is float r4 ? r4 : 0f);
+                        Emit(OpCodes.Ldc_R4, Constant<float>(instruction));
                         Push(_module.CorLibTypes.Single);
                         break;
                     case 71: // ldc.r8
-                        Emit(OpCodes.Ldc_R8, instruction.Operand is double r8 ? r8 : 0d);
+                        Emit(OpCodes.Ldc_R8, Constant<double>(instruction));
                         Push(_module.CorLibTypes.Double);
                         break;
                     case 128: // ldstr
@@ -165,7 +196,7 @@ namespace NETReactorSlayer.Core.Virtualization
                     {
                         var parameter = GetParameter(target, AsInt(instruction.Operand));
                         Emit(OpCodes.Ldarg, parameter);
-                        Push(parameter?.Type);
+                        Push(parameter.Type);
                         break;
                     }
                     case 132: // starg
@@ -179,7 +210,7 @@ namespace NETReactorSlayer.Core.Virtualization
                     {
                         var parameter = GetParameter(target, AsInt(instruction.Operand));
                         Emit(OpCodes.Ldarga, parameter);
-                        Push(ByRef(parameter?.Type));
+                        Push(new ByRefSig(parameter.Type));
                         break;
                     }
                     case 37: // ldloc
@@ -193,16 +224,20 @@ namespace NETReactorSlayer.Core.Virtualization
                     {
                         var local = GetLocal(body, AsInt(instruction.Operand));
                         var valueType = Pop();
+                        Note(local.Index, valueType);
                         Coerce(valueType, local.Type);
                         Emit(OpCodes.Stloc, local);
-                        concrete[local.Index] = valueType ?? local.Type;
+                        // A value type in an object slot was just boxed: what is loaded later is an object.
+                        concrete[local.Index] = valueType == Null || valueType is { IsValueType: true } ? null : valueType;
                         break;
                     }
                     case 152: // ldloca
                     {
                         var local = GetLocal(body, AsInt(instruction.Operand));
                         Emit(OpCodes.Ldloca, local);
-                        Push(ByRef(local?.Type));
+                        var address = new ByRefSig(local.Type);
+                        addressOf[address] = local.Index;
+                        Push(address);
                         break;
                     }
 
@@ -210,55 +245,50 @@ namespace NETReactorSlayer.Core.Virtualization
                     case 90: // callvirt
                     {
                         var callee = ResolveMethod(instruction.Operand);
-                        if (callee == null)
-                            throw new VirtualizationException($"cannot resolve call token 0x{AsInt(instruction.Operand):X8}");
-
-                        for (var i = 0; i < callee.MethodSig.Params.Count; i++)
-                            Pop();
+                        var parameters = callee.MethodSig.Params;
+                        for (var i = parameters.Count - 1; i >= 0; i--)
+                            NotePointee(Pop(), (parameters[i] as ByRefSig)?.Next);
                         // A non-virtual call to an instance method (base calls, struct methods) also takes 'this'.
                         if (callee.MethodSig.HasThis)
-                            Pop(); // this
+                            NoteInstance(Pop(), callee);
 
-                        Emit(instruction.Op == 90 ? OpCodes.Callvirt : OpCodes.Call, callee);
+                        Emit(instruction.Op == 90 && callee.MethodSig.HasThis ? OpCodes.Callvirt : OpCodes.Call, callee);
                         if (callee.MethodSig.RetType.ElementType != ElementType.Void)
-                            Push(callee.MethodSig.RetType);
+                            Push(Instantiate(callee.MethodSig.RetType, callee));
                         break;
                     }
                     case 88: // newobj
                     {
                         var ctor = ResolveMethod(instruction.Operand);
-                        if (ctor == null)
-                            throw new VirtualizationException($"cannot resolve constructor token 0x{AsInt(instruction.Operand):X8}");
-
                         for (var i = 0; i < ctor.MethodSig.Params.Count; i++)
                             Pop();
 
                         Emit(OpCodes.Newobj, ctor);
-                        Push(ctor.DeclaringType?.ToTypeSig());
+                        Push(TypeSigOf(ctor.DeclaringType));
                         break;
                     }
                     case 42: // ldfld
                     {
                         var field = ResolveField(instruction.Operand);
-                        Pop();
+                        NoteInstance(Pop(), field);
                         Emit(OpCodes.Ldfld, field);
-                        Push(field?.FieldSig?.Type);
+                        Push(Instantiate(field.FieldSig.Type, field));
                         break;
                     }
                     case 26: // ldflda
                     {
                         var field = ResolveField(instruction.Operand);
-                        Pop();
+                        NoteInstance(Pop(), field);
                         Emit(OpCodes.Ldflda, field);
-                        Push(ByRef(field?.FieldSig?.Type));
+                        Push(new ByRefSig(Instantiate(field.FieldSig.Type, field)));
                         break;
                     }
                     case 129: // stfld
                     {
                         var field = ResolveField(instruction.Operand);
                         var valueType = Pop();
-                        Pop();
-                        Coerce(valueType, field?.FieldSig?.Type);
+                        NoteInstance(Pop(), field);
+                        Coerce(valueType, Instantiate(field.FieldSig.Type, field));
                         Emit(OpCodes.Stfld, field);
                         break;
                     }
@@ -266,28 +296,33 @@ namespace NETReactorSlayer.Core.Virtualization
                     {
                         var field = ResolveField(instruction.Operand);
                         Emit(OpCodes.Ldsfld, field);
-                        Push(field?.FieldSig?.Type);
+                        Push(Instantiate(field.FieldSig.Type, field));
                         break;
                     }
                     case 80: // ldsflda
                     {
                         var field = ResolveField(instruction.Operand);
                         Emit(OpCodes.Ldsflda, field);
-                        Push(ByRef(field?.FieldSig?.Type));
+                        Push(new ByRefSig(Instantiate(field.FieldSig.Type, field)));
                         break;
                     }
                     case 153: // stsfld
                     {
                         var field = ResolveField(instruction.Operand);
-                        Coerce(Pop(), field?.FieldSig?.Type);
+                        Coerce(Pop(), Instantiate(field.FieldSig.Type, field));
                         Emit(OpCodes.Stsfld, field);
                         break;
                     }
 
                     case 60: // ldtoken
-                        Emit(OpCodes.Ldtoken, _module.ResolveToken((uint)AsInt(instruction.Operand)) as object);
-                        Push(_module.CorLibTypes.Object);
+                    {
+                        var token = Resolve<IMDTokenProvider>(instruction.Operand);
+                        Emit(OpCodes.Ldtoken, token);
+                        Push(new ValueTypeSig(_module.CorLibTypes.GetTypeRef("System",
+                            token is ITypeDefOrRef ? "RuntimeTypeHandle" :
+                            token is IField { IsField: true } ? "RuntimeFieldHandle" : "RuntimeMethodHandle")));
                         break;
+                    }
                     case 164: // ldftn
                         Emit(OpCodes.Ldftn, ResolveMethod(instruction.Operand));
                         Push(_module.CorLibTypes.IntPtr);
@@ -304,19 +339,19 @@ namespace NETReactorSlayer.Core.Virtualization
                         break;
                     case 98: // newarr
                     {
-                        var elementType = TypeSigOf(ResolveType(instruction.Operand)) ?? _module.CorLibTypes.Object;
+                        var type = ResolveType(instruction.Operand);
                         Pop();
-                        Emit(OpCodes.Newarr, elementType.ToTypeDefOrRef());
-                        Push(new SZArraySig(elementType));
+                        Emit(OpCodes.Newarr, type);
+                        Push(new SZArraySig(TypeSigOf(type)));
                         break;
                     }
                     case 157: // ldelema
                     {
-                        var elementType = TypeSigOf(ResolveType(instruction.Operand));
+                        var type = ResolveType(instruction.Operand);
                         Pop();
                         Pop();
-                        Emit(OpCodes.Ldelema, elementType?.ToTypeDefOrRef());
-                        Push(ByRef(elementType));
+                        Emit(OpCodes.Ldelema, type);
+                        Push(new ByRefSig(TypeSigOf(type)));
                         break;
                     }
                     case 46: // ldlen
@@ -336,18 +371,17 @@ namespace NETReactorSlayer.Core.Virtualization
                     case 143: Ldelem(OpCodes.Ldelem_U2, _module.CorLibTypes.UInt16); break;
                     case 161: // ldelem.any with an explicit type token
                     {
-                        var elementType = TypeSigOf(ResolveType(instruction.Operand));
+                        var type = ResolveType(instruction.Operand);
                         Pop();
                         Pop();
-                        Emit(OpCodes.Ldelem, elementType?.ToTypeDefOrRef());
-                        Push(elementType);
+                        Emit(OpCodes.Ldelem, type);
+                        Push(TypeSigOf(type));
                         break;
                     }
                     case 134: // ldelem.any with the array's element type
                     {
                         Pop();
-                        var arrayType = Pop();
-                        var elementType = ElementTypeOf(arrayType) ?? _module.CorLibTypes.Object;
+                        var elementType = ElementTypeOf(Pop()) ?? _module.CorLibTypes.Object;
                         Emit(OpCodes.Ldelem, elementType.ToTypeDefOrRef());
                         Push(elementType);
                         break;
@@ -364,65 +398,63 @@ namespace NETReactorSlayer.Core.Virtualization
                     {
                         var valueType = Pop();
                         Pop(); // index
-                        var arrayType = Pop();
-                        var elementType = ElementTypeOf(arrayType) ?? valueType ?? _module.CorLibTypes.Object;
+                        var elementType = ElementTypeOf(Pop()) ??
+                                          (valueType == Null ? null : valueType) ?? _module.CorLibTypes.Object;
                         Coerce(valueType, elementType);
                         Emit(OpCodes.Stelem, elementType.ToTypeDefOrRef());
                         break;
                     }
                     case 83: // stelem with an explicit type token
                     {
-                        var elementType = TypeSigOf(ResolveType(instruction.Operand));
+                        var type = ResolveType(instruction.Operand);
                         var valueType = Pop();
                         Pop();
                         Pop();
-                        Coerce(valueType, elementType);
-                        Emit(OpCodes.Stelem, elementType?.ToTypeDefOrRef());
+                        Coerce(valueType, TypeSigOf(type));
+                        Emit(OpCodes.Stelem, type);
                         break;
                     }
 
                     case 14: // ldobj
                     {
-                        var type = TypeSigOf(ResolveType(instruction.Operand));
-                        Pop();
-                        Emit(OpCodes.Ldobj, type?.ToTypeDefOrRef());
-                        Push(type);
+                        var type = ResolveType(instruction.Operand);
+                        NotePointee(Pop(), TypeSigOf(type));
+                        Emit(OpCodes.Ldobj, type);
+                        Push(TypeSigOf(type));
                         break;
                     }
                     case 155: // stobj
-                    case 35:
                     {
-                        var type = instruction.Op == 155
-                            ? TypeSigOf(ResolveType(instruction.Operand))
-                            : _module.CorLibTypes.Object;
+                        var type = ResolveType(instruction.Operand);
                         var valueType = Pop();
-                        Pop();
-                        Coerce(valueType, type);
-                        Emit(OpCodes.Stobj, type.ToTypeDefOrRef());
+                        NotePointee(Pop(), TypeSigOf(type));
+                        Coerce(valueType, TypeSigOf(type));
+                        Emit(OpCodes.Stobj, type);
                         break;
                     }
                     case 38: // initobj
-                        Pop();
-                        Emit(OpCodes.Initobj, ResolveType(instruction.Operand));
+                    {
+                        var type = ResolveType(instruction.Operand);
+                        NotePointee(Pop(), TypeSigOf(type));
+                        Emit(OpCodes.Initobj, type);
                         break;
-                    case 22: // untyped ldobj
-                        Pop();
-                        Emit(OpCodes.Ldobj, _module.CorLibTypes.Object.ToTypeDefOrRef());
-                        Push(_module.CorLibTypes.Object);
-                        break;
+                    }
 
-                    case 49: // stind
+                    case 49: // stind.i1/i2/i4/i8/ref share one handler: the address decides
                     case 73:
                     case 94:
-                    case 113:
                     case 139:
                     case 149:
-                    case 159:
-                    case 163:
                     {
                         var valueType = Pop();
-                        var addressType = Pop();
-                        Emit(StindFor(ElementTypeOf(addressType) ?? valueType));
+                        var address = Pop();
+                        NotePointee(address, valueType == Null ? null : valueType);
+                        var type = ElementTypeOf(address) ?? valueType;
+                        Coerce(valueType, type);
+                        if (StindFor(type) is { } stind)
+                            Emit(stind);
+                        else
+                            Emit(OpCodes.Stobj, type.ToTypeDefOrRef());
                         break;
                     }
 
@@ -439,109 +471,63 @@ namespace NETReactorSlayer.Core.Virtualization
                         break;
                     case 62: // ldnull
                         Emit(OpCodes.Ldnull);
-                        Push(_module.CorLibTypes.Object);
-                        break;
-
-                    case 119: Binary(OpCodes.Add); break;
-                    case 151: Binary(OpCodes.Sub); break;
-                    case 154: Binary(OpCodes.Mul); break;
-                    case 20: case 99: Binary(OpCodes.Div); break;
-                    case 111: case 168: Binary(OpCodes.Rem); break;
-                    case 84: Binary(OpCodes.Xor); break;
-                    case 174: Binary(OpCodes.And); break;
-                    case 167: Binary(OpCodes.Or); break;
-                    case 17: Binary(OpCodes.Shl); break;
-                    case 33: case 125: Binary(OpCodes.Shr); break;
-                    case 21: case 70: Binary(OpCodes.Sub_Ovf); break;
-                    case 36: case 115: Binary(OpCodes.Mul_Ovf); break;
-                    case 122: case 169: Binary(OpCodes.Add_Ovf); break;
-
-                    case 64: // neg
-                        Pop();
-                        Emit(OpCodes.Neg);
-                        Push(null);
-                        break;
-                    case 101: // not
-                        Pop();
-                        Emit(OpCodes.Not);
-                        Push(null);
+                        Push(Null);
                         break;
                     case 102: // ckfinite
-                        Pop();
                         Emit(OpCodes.Ckfinite);
-                        Push(_module.CorLibTypes.Double);
                         break;
 
-                    case 2: Convert(OpCodes.Conv_Ovf_U1, _module.CorLibTypes.Byte); break;
-                    case 6: case 96: Convert(OpCodes.Conv_Ovf_I1, _module.CorLibTypes.SByte); break;
-                    case 31: case 39: Convert(OpCodes.Conv_Ovf_U2, _module.CorLibTypes.UInt16); break;
-                    case 75: case 86: case 105: case 106: case 131: Convert(OpCodes.Conv_Ovf_I2, _module.CorLibTypes.Int16); break;
-                    case 4: case 5: case 28: case 34: case 147: Convert(OpCodes.Conv_I4, _module.CorLibTypes.Int32); break;
-                    case 24: case 56: case 141: case 173: Convert(OpCodes.Conv_U4, _module.CorLibTypes.UInt32); break;
-                    case 12: case 53: case 74: case 150: Convert(OpCodes.Conv_I8, _module.CorLibTypes.Int64); break;
-                    case 19: case 52: Convert(OpCodes.Conv_Ovf_U8, _module.CorLibTypes.UInt64); break;
-                    case 79: Convert(OpCodes.Conv_Ovf_U4, _module.CorLibTypes.UInt32); break;
-                    case 140: case 148: case 112: case 138: case 127: Convert(OpCodes.Conv_Ovf_U1, _module.CorLibTypes.Byte); break;
-                    case 69: Convert(OpCodes.Conv_Ovf_U2, _module.CorLibTypes.UInt16); break;
-                    case 27: case 0: case 81: Convert(OpCodes.Conv_R8, _module.CorLibTypes.Double); break;
-                    case 121: case 175: Convert(OpCodes.Conv_R4, _module.CorLibTypes.Single); break;
-                    case 8: case 9: case 18: case 44: case 51: case 67: case 172:
-                        Convert(OpCodes.Conv_I, _module.CorLibTypes.IntPtr); break;
-
-                    case 1: Branch(OpCodes.Blt, AsInt(instruction.Operand)); break;
-                    case 23: Branch(OpCodes.Ble, AsInt(instruction.Operand)); break;
-                    case 104: case 110: case 156: Branch(OpCodes.Bgt, AsInt(instruction.Operand)); break;
-                    case 45: case 170: Branch(OpCodes.Bge, AsInt(instruction.Operand)); break;
-                    case 76: Branch(OpCodes.Beq, AsInt(instruction.Operand)); break;
-                    case 15: case 144: Branch(OpCodes.Bne_Un, AsInt(instruction.Operand)); break;
-                    case 40: Branch(OpCodes.Brfalse, AsInt(instruction.Operand)); break;
-                    case 142: Branch(OpCodes.Brtrue, AsInt(instruction.Operand)); break;
-                    case 100: Branch(OpCodes.Br, AsInt(instruction.Operand)); break;
-                    case 158: Branch(OpCodes.Leave, AsInt(instruction.Operand)); break;
-
-                    case 32: ComparePush(OpCodes.Clt); break;
-                    case 118: ComparePush(OpCodes.Clt); break;
-                    case 50: ComparePush(OpCodes.Cgt); break;
-                    case 93: ComparePush(OpCodes.Ceq); break;
-                    case 135: // clt + brtrue
-                        Pop();
-                        Pop();
-                        Emit(OpCodes.Clt);
-                        Emit(OpCodes.Dup);
-                        Push(_module.CorLibTypes.Boolean);
-                        pendingBranches.Add((Emit(OpCodes.Brtrue), AsInt(instruction.Operand)));
+                    case 40: Pop(); Branch(OpCodes.Brfalse, AsInt(instruction.Operand)); break;
+                    case 142: Pop(); Branch(OpCodes.Brtrue, AsInt(instruction.Operand)); break;
+                    case 100:
+                        Branch(OpCodes.Br, AsInt(instruction.Operand));
+                        reachable = false;
+                        break;
+                    case 158:
+                        stack.Clear();
+                        Branch(OpCodes.Leave, AsInt(instruction.Operand));
+                        reachable = false;
                         break;
 
                     case 13: // switch
+                    {
                         Pop();
-                        pendingSwitches.Add((Emit(OpCodes.Switch), instruction.Operand as int[] ?? Array.Empty<int>()));
+                        var targets = Constant<int[]>(instruction);
+                        foreach (var index in targets)
+                            Flow(index);
+                        pendingSwitches.Add((Emit(OpCodes.Switch), targets));
                         break;
+                    }
 
                     case 41: // ret
                         if (target.MethodSig.RetType.ElementType != ElementType.Void)
-                            Pop();
+                            Coerce(Pop(), target.MethodSig.RetType);
                         Emit(OpCodes.Ret);
+                        reachable = false;
                         break;
                     case 77: // rethrow
                         Emit(OpCodes.Rethrow);
+                        reachable = false;
                         break;
                     case 165: // throw
-                        Pop();
                         Emit(OpCodes.Throw);
+                        reachable = false;
                         break;
                     case 160: // endfinally
                         Emit(OpCodes.Endfinally);
+                        reachable = false;
                         break;
                     case 55: // endfilter
-                        Pop();
                         Emit(OpCodes.Endfilter);
+                        reachable = false;
                         break;
 
-                    case 68: case 107: // cpblk
+                    case 68: // initblk
+                    case 107: // cpblk
                         Pop();
                         Pop();
                         Pop();
-                        Emit(OpCodes.Cpblk);
+                        Emit(instruction.Op == 68 ? OpCodes.Initblk : OpCodes.Cpblk);
                         break;
                     case 120: // localloc
                         Pop();
@@ -550,33 +536,37 @@ namespace NETReactorSlayer.Core.Virtualization
                         break;
                     case 57: // isinst
                     {
-                        var type = TypeSigOf(ResolveType(instruction.Operand));
+                        var type = ResolveType(instruction.Operand);
                         Pop();
-                        Emit(OpCodes.Isinst, type?.ToTypeDefOrRef());
-                        Push(type);
+                        Emit(OpCodes.Isinst, type);
+                        Push(TypeSigOf(type) is { IsValueType: false } result ? result : _module.CorLibTypes.Object);
                         break;
                     }
-                    case 108: // unbox.any
+                    case 109: // unbox.any (on a reference type the same as castclass)
                     {
-                        var type = TypeSigOf(ResolveType(instruction.Operand));
+                        var type = ResolveType(instruction.Operand);
                         Pop();
-                        Emit(OpCodes.Unbox_Any, type?.ToTypeDefOrRef());
-                        Push(type);
+                        Emit(OpCodes.Unbox_Any, type);
+                        Push(TypeSigOf(type));
                         break;
                     }
-                    case 109: // castclass
+                    case 5:
                     {
-                        var type = TypeSigOf(ResolveType(instruction.Operand));
+                        // The handler unwraps its operand without looking at the type, which serves unbox and
+                        // castclass alike. Only one of the two is valid for any given type.
+                        var type = ResolveType(instruction.Operand);
+                        if (type is TypeRef reference && reference.Resolve() == null)
+                            throw new VirtualizationException(
+                                $"cannot tell unbox from castclass: {type.FullName} is not resolvable");
+                        var signature = TypeSigOf(type);
                         Pop();
-                        Emit(OpCodes.Castclass, type?.ToTypeDefOrRef());
-                        Push(type);
+                        Emit(signature.IsValueType ? OpCodes.Unbox : OpCodes.Castclass, type);
+                        Push(signature.IsValueType ? new ByRefSig(signature) : signature);
                         break;
                     }
-                    case 97: // re-box the value with its runtime type: no code needed
-                        break;
 
                     case 16: case 30: case 65: case 91: case 124: case 162: case 171:
-                        Emit(OpCodes.Nop);
+                        TranslateNop(instruction);
                         break;
 
                     default:
@@ -584,27 +574,20 @@ namespace NETReactorSlayer.Core.Virtualization
                             $"unsupported VM opcode {instruction.Op} ({VmOps.Name(instruction.Op)}) at instruction {instruction.Index}");
                 }
 
-                // Every VM instruction must own at least one CIL instruction so branch targets stay valid.
-                if (code.Count == startIndex)
-                    Emit(OpCodes.Nop);
                 labels[instruction.Index] = code[startIndex];
             }
 
-            // Sentinal label for branches that point one past the last instruction.
-            var end = Emit(OpCodes.Nop);
+            Instruction Target(int index) => labels.TryGetValue(index, out var instruction)
+                ? instruction
+                : throw new VirtualizationException($"branch to instruction {index}, which does not exist");
 
-            foreach (var (branch, targetIndex) in pendingBranches)
-                branch.Operand = targetIndex >= 0 && targetIndex < vmMethod.Instructions.Count
-                    ? labels[targetIndex]
-                    : end;
+            // One past the last instruction: dnlib uses null for "end of the method".
+            Instruction Boundary(int index) => index >= vmMethod.Instructions.Count ? null : Target(index);
 
+            foreach (var (branch, index) in pendingBranches)
+                branch.Operand = Target(index);
             foreach (var (switchInstruction, targets) in pendingSwitches)
-            {
-                var resolved = new Instruction[targets.Length];
-                for (var i = 0; i < targets.Length; i++)
-                    resolved[i] = targets[i] >= 0 && targets[i] < vmMethod.Instructions.Count ? labels[targets[i]] : end;
-                switchInstruction.Operand = resolved;
-            }
+                switchInstruction.Operand = targets.Select(Target).ToArray();
 
             foreach (var handler in vmMethod.Handlers)
             {
@@ -616,20 +599,15 @@ namespace NETReactorSlayer.Core.Virtualization
                     _ => ExceptionHandlerType.Fault
                 };
 
-                var clause = new ExceptionHandler(type)
+                body.ExceptionHandlers.Add(new ExceptionHandler(type)
                 {
-                    TryStart = Label(labels, handler.TryStart, end),
-                    TryEnd = Label(labels, handler.TryEnd + 1, end),
-                    HandlerStart = Label(labels, handler.HandlerStart, end),
-                    HandlerEnd = Label(labels, handler.HandlerEnd + 1, end)
-                };
-
-                if (type == ExceptionHandlerType.Catch)
-                    clause.CatchType = ResolveType(handler.Extra);
-                else if (type == ExceptionHandlerType.Filter)
-                    clause.FilterStart = Label(labels, handler.Extra, end);
-
-                body.ExceptionHandlers.Add(clause);
+                    TryStart = Target(handler.TryStart),
+                    TryEnd = Boundary(handler.TryEnd + 1),
+                    HandlerStart = Target(handler.HandlerStart),
+                    HandlerEnd = Boundary(handler.HandlerEnd + 1),
+                    CatchType = type == ExceptionHandlerType.Catch ? ResolveType(handler.Extra) : null,
+                    FilterStart = type == ExceptionHandlerType.Filter ? Target(handler.Extra) : null
+                });
             }
 
             foreach (var instruction in code)
@@ -645,43 +623,87 @@ namespace NETReactorSlayer.Core.Virtualization
             body.MaxStack = (ushort)Math.Min(ushort.MaxValue, Math.Max(8u, maxStack));
             return body;
 
-            void TranslateDirect(VmInstruction instruction)
+            void TranslateDirect(VmInstruction instruction, OpCode opCode)
             {
-                var opCode = instruction.Direct;
-                if (opCode.OperandType == OperandType.InlineBrTarget)
+                if (opCode.Code == Code.Box)
                 {
                     Pop();
-                    Pop();
-                    pendingBranches.Add((Emit(opCode), AsInt(instruction.Operand)));
-                }
-                else if (opCode.Code is Code.Ceq or Code.Clt or Code.Clt_Un or Code.Cgt or Code.Cgt_Un)
-                    ComparePush(opCode);
-                else if (opCode.StackBehaviourPop == StackBehaviour.Pop1_pop1)
-                    Binary(opCode);
-                else if (opCode.Code == Code.Box)
-                {
-                    var type = TypeSigOf(ResolveType(instruction.Operand));
-                    Pop();
-                    Emit(OpCodes.Box, type?.ToTypeDefOrRef());
+                    Emit(opCode, ResolveType(instruction.Operand));
                     Push(_module.CorLibTypes.Object);
                 }
-                else
-                    Convert(opCode, ConversionResult(opCode));
+                else if (opCode.OperandType == OperandType.InlineBrTarget)
+                {
+                    Pop();
+                    Pop();
+                    Branch(opCode, AsInt(instruction.Operand));
+                }
+                else if (opCode.Name.StartsWith("stind.", StringComparison.Ordinal))
+                {
+                    Pop();
+                    NotePointee(Pop(), ResultType(opCode));
+                    Emit(opCode);
+                }
+                else if (opCode.Code == Code.Ldind_Ref)
+                {
+                    var type = ElementTypeOf(Pop());
+                    Emit(opCode);
+                    Push(type ?? _module.CorLibTypes.Object);
+                }
+                else if (opCode.StackBehaviourPop == StackBehaviour.Pop1_pop1)
+                {
+                    var right = Pop();
+                    var left = Pop();
+                    Emit(opCode);
+                    Push(opCode.Code is Code.Ceq or Code.Clt or Code.Clt_Un or Code.Cgt or Code.Cgt_Un
+                        ? _module.CorLibTypes.Boolean
+                        : ArithmeticResult(left, opCode.Code is Code.Shl or Code.Shr or Code.Shr_Un ? left : right));
+                }
+                else if (opCode.Code is Code.Neg or Code.Not)
+                {
+                    var operand = Pop();
+                    Emit(opCode);
+                    Push(ArithmeticResult(operand, operand));
+                }
+                else // conv.*, ldind.*
+                {
+                    Pop();
+                    Emit(opCode);
+                    Push(ResultType(opCode));
+                }
             }
 
-            // Only types that need a box when stored into an object slot matter; null means "unknown".
-            TypeSig ConversionResult(OpCode opCode) => opCode.Code switch
+            // The VM needs no castclass and no constrained prefix, so both are no-ops to it. The type token they
+            // carried is still there, and what is on the stack tells which one it was.
+            void TranslateNop(VmInstruction instruction)
             {
-                Code.Neg or Code.Not => null,
-                _ => opCode.StackBehaviourPush switch
+                var next = instruction.Index + 1 < vmMethod.Instructions.Count
+                    ? vmMethod.Instructions[instruction.Index + 1]
+                    : null;
+                if (instruction.Operand is not int token || (token >> 24) is not (0x01 or 0x02 or 0x1B) ||
+                    TryResolve(token) is not ITypeDefOrRef type)
                 {
-                    StackBehaviour.Pushi8 => _module.CorLibTypes.Int64,
-                    StackBehaviour.Pushr4 => _module.CorLibTypes.Single,
-                    StackBehaviour.Pushr8 => _module.CorLibTypes.Double,
-                    StackBehaviour.Pushi => _module.CorLibTypes.Int32,
-                    _ => null
+                    Emit(OpCodes.Nop);
+                    return;
                 }
-            };
+
+                var signature = TypeSigOf(type);
+                if (next is { Direct: null, Op: 90 } && TryResolve(AsInt(next.Operand)) is IMethod { MethodSig: { } called } &&
+                    stack.Count > called.Params.Count &&
+                    stack.ElementAt(called.Params.Count) is ByRefSig instance)
+                {
+                    NotePointee(instance, signature);
+                    Emit(OpCodes.Constrained, type);
+                }
+                else if (!signature.IsValueType && !signature.IsGenericParameter && stack.Count > 0 &&
+                         stack.Peek() is not (ByRefSig or { IsValueType: true }))
+                {
+                    Pop();
+                    Emit(OpCodes.Castclass, type);
+                    Push(signature);
+                }
+                else
+                    Emit(OpCodes.Nop);
+            }
 
             void Ldelem(OpCode opCode, TypeSig elementType)
             {
@@ -690,83 +712,104 @@ namespace NETReactorSlayer.Core.Virtualization
                 Emit(opCode);
                 Push(elementType);
             }
-
-            void Convert(OpCode opCode, TypeSig resultType)
-            {
-                Pop();
-                Emit(opCode);
-                Push(resultType);
-            }
         }
 
         /// <summary>
-        ///     The VM declares most local slots as <c>object</c>, which loses array element types and forces
-        ///     the translator to guess (for example when emitting <c>stelem</c>). Slots that are written
-        ///     exactly once are given the type of the value that is stored into them, which is what the
-        ///     original, pre-virtualization IL used.
+        ///     Gives slots declared as object the type of what the code keeps in them, which is what the original
+        ///     IL declared. A slot stays object when that is unknown or not one single type.
         /// </summary>
-        private void InferLocalTypes(VmMethod vmMethod, CilBody body)
+        private static bool InferLocalTypes(TypeSig[] locals, List<TypeSig>[] evidence)
         {
-            var stores = new int[body.Variables.Count];
-            var storedTypes = new TypeSig[body.Variables.Count];
-
-            for (var i = 0; i < vmMethod.Instructions.Count; i++)
+            var changed = false;
+            for (var i = 0; i < locals.Length; i++)
             {
-                var instruction = vmMethod.Instructions[i];
-                if (instruction.Op != 10) // stloc
+                var isByRef = locals[i] is ByRefSig;
+                if ((isByRef ? locals[i].Next : locals[i]).ElementType != ElementType.Object ||
+                    evidence[i] == null || evidence[i].Contains(null))
                     continue;
 
-                var index = AsInt(instruction.Operand);
-                if (index < 0 || index >= stores.Length)
+                var types = evidence[i].Where(x => x != Null).Select(x => x.RemovePinnedAndModifiers())
+                    .GroupBy(x => x.FullName).Select(x => x.First()).ToList();
+                // Constants assigned to an enum slot are plain integers.
+                if (types.Count > 1 && types.All(x => x.IsValueType))
+                    types.RemoveAll(x => x.IsPrimitive);
+                if (types.Count != 1 || types[0] is ByRefSig != isByRef || types[0].FullName == locals[i].FullName)
                     continue;
 
-                stores[index]++;
-                if (i > 0)
-                    storedTypes[index] = ProducerType(vmMethod.Instructions[i - 1]);
+                locals[i] = types[0];
+                changed = true;
             }
 
-            for (var i = 0; i < body.Variables.Count; i++)
-            {
-                if (stores[i] != 1 || storedTypes[i] == null)
-                    continue;
-                if (body.Variables[i].Type.ElementType != ElementType.Object)
-                    continue;
-                if (storedTypes[i].ElementType == ElementType.Object || storedTypes[i].IsByRef)
-                    continue;
-
-                body.Variables[i].Type = storedTypes[i];
-            }
+            return changed;
         }
 
-        /// <summary>Best-effort type of the value produced by an instruction, used by the local inference.</summary>
-        private TypeSig ProducerType(VmInstruction instruction) => instruction.Op switch
-        {
-            98 => new SZArraySig(TypeSigOf(ResolveType(instruction.Operand)) ?? _module.CorLibTypes.Object),
-            128 => _module.CorLibTypes.String,
-            62 => _module.CorLibTypes.Object,
-            117 or 90 => ResolveMethod(instruction.Operand) is { } method &&
-                         method.MethodSig.RetType.ElementType != ElementType.Void
-                ? method.MethodSig.RetType
-                : null,
-            88 => ResolveMethod(instruction.Operand)?.DeclaringType?.ToTypeSig(),
-            126 or 42 => ResolveField(instruction.Operand)?.FieldSig?.Type,
-            14 => TypeSigOf(ResolveType(instruction.Operand)),
-            166 => _module.CorLibTypes.Int32,
-            63 => _module.CorLibTypes.Int64,
-            71 => _module.CorLibTypes.Double,
-            78 => _module.CorLibTypes.Single,
-            _ => null
-        };
+        /// <summary>Marks "null" on the type stack: it fits every reference type and says nothing about a slot.</summary>
+        private static readonly TypeSig Null = new SentinelSig();
 
-        private static Instruction Label(IReadOnlyDictionary<int, Instruction> labels, int index, Instruction end) =>
-            labels.TryGetValue(index, out var instruction) ? instruction : end;
-
-        private static int AsInt(object operand) => operand switch
+        private static TypeSig Merge(TypeSig a, TypeSig b)
         {
-            int value => value,
-            long value => (int)value,
-            _ => 0
-        };
+            if (a == null || b == null)
+                return null;
+            if (a == Null)
+                return b;
+            return b == Null || a.FullName == b.FullName || a.IsValueType && b.IsValueType ? a : null;
+        }
+
+        /// <summary>Type of the value a conv.*, ldind.* or stind.* works with, taken from the end of its name.</summary>
+        private TypeSig ResultType(OpCode opCode)
+        {
+            var name = opCode.Name.EndsWith(".un", StringComparison.Ordinal)
+                ? opCode.Name.Substring(0, opCode.Name.Length - 3)
+                : opCode.Name;
+            var corlib = _module.CorLibTypes;
+            return name.Substring(name.LastIndexOf('.') + 1) switch
+            {
+                "i1" => corlib.SByte,
+                "u1" => corlib.Byte,
+                "i2" => corlib.Int16,
+                "u2" => corlib.UInt16,
+                "i4" => corlib.Int32,
+                "u4" => corlib.UInt32,
+                "i8" => corlib.Int64,
+                "u8" => corlib.UInt64,
+                "i" => corlib.IntPtr,
+                "u" => corlib.UIntPtr,
+                "r4" => corlib.Single,
+                "r" or "r8" => corlib.Double,
+                _ => null
+            };
+        }
+
+        /// <summary>Result of an arithmetic operator: the wider operand; null when it is not a plain number.</summary>
+        private TypeSig ArithmeticResult(TypeSig left, TypeSig right)
+        {
+            if (left is not { IsValueType: true } || right is not { IsValueType: true })
+                return null;
+            foreach (var wide in new[]
+                     {
+                         ElementType.R8, ElementType.R4, ElementType.I8, ElementType.U8, ElementType.I, ElementType.U
+                     })
+                if (left.ElementType == wide || right.ElementType == wide)
+                    return left.ElementType == wide ? left : right;
+            return left.ElementType is ElementType.U4 or ElementType.ValueType ? left : _module.CorLibTypes.Int32;
+        }
+
+        /// <summary>Replaces the generic parameters in a member's signature by the arguments of its reference.</summary>
+        private static TypeSig Instantiate(TypeSig type, IMemberRef member) =>
+            type.ContainsGenericParameter
+                ? GenericArgsSubstitutor.Create(type,
+                    ((member.DeclaringType as TypeSpec)?.TypeSig as GenericInstSig)?.GenericArguments,
+                    (member as MethodSpec)?.GenericInstMethodSig?.GenericArguments)
+                : type;
+
+        private static T Constant<T>(VmInstruction instruction) => instruction.Operand is T value
+            ? value
+            : throw new VirtualizationException(
+                $"instruction {instruction.Index} ({VmOps.Name(instruction.Op)}) has no {typeof(T).Name} operand");
+
+        private static int AsInt(object operand) => operand is int value
+            ? value
+            : throw new VirtualizationException("an instruction lacks its integer operand");
 
         private static TypeSig ElementTypeOf(TypeSig type) => type switch
         {
@@ -775,8 +818,6 @@ namespace NETReactorSlayer.Core.Virtualization
             ByRefSig byRef => byRef.Next,
             _ => null
         };
-
-        private static TypeSig ByRef(TypeSig type) => type == null ? null : new ByRefSig(type);
 
         private static Local GetLocal(CilBody body, int index)
         {
@@ -797,6 +838,7 @@ namespace NETReactorSlayer.Core.Virtualization
             return method.Parameters[index];
         }
 
+        /// <summary>The stind for a location of this type; null when it takes a stobj (structs, enums, generics).</summary>
         private static OpCode StindFor(TypeSig type) => type?.ElementType switch
         {
             ElementType.Boolean or ElementType.I1 or ElementType.U1 => OpCodes.Stind_I1,
@@ -805,30 +847,28 @@ namespace NETReactorSlayer.Core.Virtualization
             ElementType.I8 or ElementType.U8 => OpCodes.Stind_I8,
             ElementType.R4 => OpCodes.Stind_R4,
             ElementType.R8 => OpCodes.Stind_R8,
-            ElementType.I or ElementType.U or ElementType.I or ElementType.U => OpCodes.Stind_I,
-            _ => OpCodes.Stind_Ref
+            ElementType.I or ElementType.U => OpCodes.Stind_I,
+            ElementType.Var or ElementType.MVar => null,
+            _ => type is { IsValueType: true } ? null : OpCodes.Stind_Ref
         };
 
+        /// <summary>
+        ///     Without a string pool the operand indexes the module's #US heap. The VM throws for an index that
+        ///     does not exist; so does this, rather than putting an empty string into the output.
+        /// </summary>
         private string ResolveString(int index)
         {
-            if (_vm.Strings.Count > 0)
-                return index >= 0 && index < _vm.Strings.Count ? _vm.Strings[index] : string.Empty;
-
-            try
-            {
-                return _module.USStream?.Read((uint)index) ?? string.Empty;
-            }
-            catch
-            {
-                return string.Empty;
-            }
+            var text = _vm.Strings.Count > 0
+                ? index >= 0 && index < _vm.Strings.Count ? _vm.Strings[index] : null
+                : _module.USStream?.Read((uint)index & 0x00FFFFFF);
+            return text ?? throw new VirtualizationException($"string {index} does not exist");
         }
 
-        private IMethod ResolveMethod(object operand)
+        private IMDTokenProvider TryResolve(int token)
         {
             try
             {
-                return _module.ResolveToken((uint)AsInt(operand)) as IMethod;
+                return _module.ResolveToken((uint)token, _genericContext);
             }
             catch
             {
@@ -836,29 +876,18 @@ namespace NETReactorSlayer.Core.Virtualization
             }
         }
 
-        private IField ResolveField(object operand)
-        {
-            try
-            {
-                return _module.ResolveToken((uint)AsInt(operand)) as IField;
-            }
-            catch
-            {
-                return null;
-            }
-        }
+        private T Resolve<T>(object operand) where T : class => TryResolve(AsInt(operand)) as T ??
+            throw new VirtualizationException($"cannot resolve token 0x{AsInt(operand):X8} as {typeof(T).Name}");
 
-        private ITypeDefOrRef ResolveType(object operand)
-        {
-            try
-            {
-                return _module.ResolveToken((uint)AsInt(operand)) as ITypeDefOrRef;
-            }
-            catch
-            {
-                return null;
-            }
-        }
+        private IMethod ResolveMethod(object operand) => Resolve<IMethod>(operand) is { MethodSig: not null } method
+            ? method
+            : throw new VirtualizationException($"token 0x{AsInt(operand):X8} is not a method");
+
+        private IField ResolveField(object operand) => Resolve<IField>(operand) is { FieldSig: not null } field
+            ? field
+            : throw new VirtualizationException($"token 0x{AsInt(operand):X8} is not a field");
+
+        private ITypeDefOrRef ResolveType(object operand) => Resolve<ITypeDefOrRef>(operand);
 
         /// <summary>Decodes the local type descriptor used by the VM method header.</summary>
         private TypeSig DecodeLocalType(int encoded)

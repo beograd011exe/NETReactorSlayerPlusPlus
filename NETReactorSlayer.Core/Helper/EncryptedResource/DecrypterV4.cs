@@ -70,8 +70,6 @@ internal partial class EncryptedResource
 
             }
 
-            var debugStringValues = Encoding.Unicode.GetString(decrypted);
-
             return decrypted;
         }
 
@@ -108,7 +106,7 @@ internal partial class EncryptedResource
         private bool FindNetCoreDecrypterMethod(MethodDef method)
         {
             var instrs = method.Body.Instructions;
-            for (var i = 0; i < instrs.Count - 5; i++)
+            for (var i = 0; i < instrs.Count - 6; i++)
             {
                 //this was not working with anti tamper enabled
                 //The instruction is modified in a later stage when enabled

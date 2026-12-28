@@ -31,6 +31,10 @@ namespace NETReactorSlayer.Core.Helper
         // exactly which methods are still virtualized and where they went.
         public static MethodDef FindVmEntry(IContext context)
         {
+            // The signature alone could be the application's own; the dispatcher is the one with the most callers.
+            // An assembly with a single virtualized method has a dispatcher with a single caller.
+            MethodDef best = null;
+            var bestCallers = 0;
             foreach (var method in context.Module.GetTypes().SelectMany(t => t.Methods))
                 if (method.IsStatic && method.MethodSig != null && method.MethodSig.Params.Count == 3 &&
                     method.MethodSig.RetType.FullName == "System.Object[]" &&
@@ -40,10 +44,26 @@ namespace NETReactorSlayer.Core.Helper
                     (method.MethodSig.Params[1].FullName == "System.Object" ||
                      method.MethodSig.Params[1].FullName == "System.Object[]") &&
                     method.MethodSig.Params[2].FullName == "System.Object" &&
-                    CallersOf(context, method).Skip(1).Any()) // real dispatcher has many callers
-                    return method;
-            return null;
+                    CallersOf(context, method).Count() is var callers && callers > bestCallers)
+                {
+                    best = method;
+                    bestCallers = callers;
+                }
+
+            return best;
         }
+
+        /// <summary>
+        ///     Instance methods of structs go through a generic sibling of the entry that hands the changed
+        ///     instance back: <c>object[] Entry&lt;T&gt;(int methodIndex, object[] args, ref T instance)</c>.
+        /// </summary>
+        private static bool IsVmEntry(MethodDef method, MethodDef vmEntry) =>
+            method != null && (method == vmEntry ||
+                               method.DeclaringType == vmEntry.DeclaringType && method.IsStatic &&
+                               method.GenericParameters.Count == 1 && method.MethodSig.Params.Count == 3 &&
+                               method.MethodSig.RetType.FullName == "System.Object[]" &&
+                               method.MethodSig.Params[0].ElementType == ElementType.I4 &&
+                               method.MethodSig.Params[2].IsByRef);
 
         public static List<KeyValuePair<MethodDef, int>> GetVirtualizedStubs(IContext context, MethodDef vmEntry)
         {
@@ -53,14 +73,14 @@ namespace NETReactorSlayer.Core.Helper
             foreach (var method in context.Module.GetTypes()
                          .SelectMany(t => t.Methods.Where(x => x.HasBody && x.Body.HasInstructions)))
             {
-                if (method == vmEntry)
+                if (IsVmEntry(method, vmEntry))
                     continue;
                 var instrs = method.Body.Instructions;
                 for (var i = 0; i < instrs.Count; i++)
                 {
                     if (instrs[i].OpCode.Code != Code.Call ||
                         instrs[i].Operand is not IMethod called ||
-                        called.ResolveMethodDef() != vmEntry)
+                        !IsVmEntry(called.ResolveMethodDef(), vmEntry))
                         continue;
                     var index = -1;
                     for (var j = i - 1; j >= 0; j--)

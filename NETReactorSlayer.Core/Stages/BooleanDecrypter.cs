@@ -95,10 +95,8 @@ namespace NETReactorSlayer.Core.Stages
                     try
                     {
                         var value = Decrypt(offset, bytes);
-                        if (value)
-                            method.Body.Instructions[i] = Instruction.CreateLdcI4(1);
-                        else
-                            method.Body.Instructions[i] = Instruction.CreateLdcI4(0);
+                        method.Body.Instructions[i].OpCode = value ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0;
+                        method.Body.Instructions[i].Operand = null;
                         method.Body.Instructions[i - 1].OpCode = OpCodes.Nop;
                         count++;
                     }

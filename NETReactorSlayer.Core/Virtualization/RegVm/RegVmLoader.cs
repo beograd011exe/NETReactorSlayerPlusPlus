@@ -173,7 +173,7 @@ namespace NETReactorSlayer.Core.Virtualization.RegVm
             bytes[o] = 0x17; // ldc.i4.1
             if (m.MethodSig != null && m.MethodSig.RetType.ElementType == ElementType.I8)
             {
-                bytes[o + 1] = 0x69; // conv.i8
+                bytes[o + 1] = 0x6A; // conv.i8
                 bytes[o + 2] = 0x2A; // ret
             }
             else

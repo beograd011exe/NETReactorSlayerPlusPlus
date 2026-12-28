@@ -25,6 +25,8 @@ namespace NETReactorSlayer.GUI
 
         public void Write(string text, Color? color = null)
         {
+            if (_richTextBox.IsDisposed) // the window was closed while the CLI is still running
+                return;
             if (_richTextBox.InvokeRequired)
             {
                 _richTextBox.Invoke(new MethodInvoker(() => { Write(text, color); }));
@@ -41,14 +43,7 @@ namespace NETReactorSlayer.GUI
 
         public void WriteLine(string text, Color? color = null)
         {
-            Write($"{text}", color);
-            if (_richTextBox.InvokeRequired)
-            {
-                _richTextBox.Invoke(new MethodInvoker(() => { _richTextBox.AppendText(Environment.NewLine); }));
-                return;
-            }
-
-            _richTextBox.AppendText(Environment.NewLine);
+            Write(text + Environment.NewLine, color);
         }
 
         public void Clear() => _richTextBox.Clear();
