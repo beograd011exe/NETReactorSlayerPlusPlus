@@ -108,10 +108,7 @@ namespace NETReactorSlayer.Core.Stages
             foreach (var typeDef in TypesToRemove.Select(type => type.ResolveTypeDef()))
                 try
                 {
-                    if (typeDef.DeclaringType != null)
-                        typeDef.DeclaringType.NestedTypes.Remove(typeDef);
-                    else
-                        Context.Module.Types.Remove(typeDef);
+                    RemoveType(typeDef);
                 }
                 catch { }
 
@@ -138,6 +135,17 @@ namespace NETReactorSlayer.Core.Stages
 
             if (keptResources > 0)
                 Context.Logger.Warn($"Kept {keptResources} obfuscator resource(s) still loaded by remaining code.");
+        }
+
+        // dnlib's type finder walks Module.Types lazily and throws once the list has changed. It swallows that while
+        // parsing attributes, whose type arguments would then keep their old names through the renamer.
+        private void RemoveType(TypeDef type)
+        {
+            if (type.DeclaringType != null)
+                type.DeclaringType.NestedTypes.Remove(type);
+            else
+                Context.Module.Types.Remove(type);
+            Context.Module.ResetTypeDefFindCache();
         }
 
         // Never delete a method/type that surviving code still calls: e.g. a string decrypter whose call
@@ -231,11 +239,7 @@ namespace NETReactorSlayer.Core.Stages
                 if (entryPoint.HasParams() && Context.Module.EntryPoint.HasParams() &&
                     entryPoint.Parameters.First().Type.FullName == "System.Object")
                     entryPoint.Parameters.First().Type = Context.Module.EntryPoint.Parameters.First().Type;
-                if (Context.Module.EntryPoint.DeclaringType.DeclaringType != null)
-                    Context.Module.EntryPoint.DeclaringType.DeclaringType.NestedTypes.Remove(
-                        Context.Module.EntryPoint.DeclaringType);
-                else
-                    Context.Module.Types.Remove(Context.Module.EntryPoint.DeclaringType);
+                RemoveType(Context.Module.EntryPoint.DeclaringType);
                 Context.Logger.Info(
                     $"Entrypoint fixed: {Context.Module.EntryPoint.MDToken.ToInt32()} -> {entryPoint.MDToken.ToInt32()}");
                 Context.Module.EntryPoint = entryPoint;
@@ -288,10 +292,7 @@ namespace NETReactorSlayer.Core.Stages
                 MethodCallRemover.RemoveCalls(Context, methodDef);
                 try
                 {
-                    if (methodDef?.DeclaringType.DeclaringType != null)
-                        methodDef.DeclaringType.DeclaringType.NestedTypes.Remove(methodDef.DeclaringType);
-                    else
-                        Context.Module.Types.Remove(methodDef?.DeclaringType);
+                    RemoveType(methodDef?.DeclaringType);
                 }
                 catch { }
 

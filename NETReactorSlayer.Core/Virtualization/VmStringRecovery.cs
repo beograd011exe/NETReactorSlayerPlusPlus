@@ -248,6 +248,9 @@ namespace NETReactorSlayer.Core.Virtualization
                         called.ResolveMethodDef() != candidate.Reader)
                         continue;
 
+                    if (IsForwarder(instructions))
+                        continue;
+
                     // A jump into the expression or to the call brings a different key along.
                     var start = FindExpressionStart(instructions, i);
                     targets ??= new HashSet<Instruction>(instructions.SelectMany(x => x.Operand switch
@@ -284,6 +287,13 @@ namespace NETReactorSlayer.Core.Virtualization
             }
 
             return count;
+        }
+
+        /// <summary>"return Reader(argument);": a leftover wrapper whose own calls were inlined earlier.</summary>
+        private static bool IsForwarder(IList<Instruction> instructions)
+        {
+            var code = instructions.Where(x => x.OpCode.Code != Code.Nop).ToList();
+            return code.Count == 3 && code[0].IsLdarg() && code[2].OpCode.Code == Code.Ret;
         }
 
         /// <summary>Evaluates the integer argument of the reader call.</summary>

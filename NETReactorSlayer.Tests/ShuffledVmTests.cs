@@ -71,12 +71,49 @@ namespace NETReactorSlayer.Tests
         [Fact]
         public void LeadingFlagByteMarksShuffledBuilds()
         {
-            Assert.True(VmModule.TryParse(Program(null), out var plain, out _));
+            var canonical = new VmModuleBuilder().Opcode(166, 1).Opcode(41, 0)
+                .Method(0x06000001, new int[0], 2, new byte[] { 166, 5, 41 }).Build();
+            Assert.True(VmModule.TryParse(canonical, out var plain, out _));
             Assert.False(plain.ShuffledOpcodes);
             Assert.True(VmModule.TryParse(Program(0), out var shuffled, out _));
             Assert.True(shuffled.ShuffledOpcodes);
             Assert.Equal(9, Assert.Single(shuffled.Methods).Instructions.Count);
             Assert.False(VmModule.TryParse(Program(2), out _, out _));
+        }
+
+        // Some builds shuffle without saying so. Opcode 3 is stelem, which never carries an operand.
+        [Fact]
+        public void OperandKindsThatContradictTheCanonicalOpcodesMarkShuffledBuilds()
+        {
+            Assert.True(VmModule.TryParse(Program(null), out var vm, out _));
+            Assert.True(vm.ShuffledOpcodes);
+        }
+
+        [Fact]
+        public void SlotArrayIsFoundWhenTheIndexIsNotKeptInALocal()
+        {
+            var module = new ModuleDefUser("t");
+            var stack = new FieldDefUser("stack", new FieldSig(module.CorLibTypes.Object));
+            var slots = new FieldDefUser("slots", new FieldSig(module.CorLibTypes.Object));
+            var operand = new FieldDefUser("operand", new FieldSig(module.CorLibTypes.Object));
+            var value = new Local(module.CorLibTypes.Object);
+
+            // value = this.slots[(int)this.operand]; this.stack.Push(value)
+            var code = new List<Instruction>
+            {
+                OpCodes.Ldarg_0.ToInstruction(), OpCodes.Ldfld.ToInstruction(slots),
+                OpCodes.Ldarg_0.ToInstruction(), OpCodes.Ldfld.ToInstruction(operand),
+                OpCodes.Unbox_Any.ToInstruction(module.CorLibTypes.Int32.TypeDefOrRef),
+                OpCodes.Ldelem_Ref.ToInstruction(), OpCodes.Stloc.ToInstruction(value),
+                OpCodes.Ldarg_0.ToInstruction(), OpCodes.Ldfld.ToInstruction(stack),
+                OpCodes.Ldloc.ToInstruction(value), OpCodes.Ret.ToInstruction()
+            };
+            Assert.Same(slots, VmOpcodeMapper.IndexedField(code));
+
+            // this.stack.Push(this.slots[(int)this.operand])
+            code = new List<Instruction> { OpCodes.Ldarg_0.ToInstruction(), OpCodes.Ldfld.ToInstruction(stack) }
+                .Concat(code.Take(6)).ToList();
+            Assert.Same(slots, VmOpcodeMapper.IndexedField(code));
         }
 
         [Fact]

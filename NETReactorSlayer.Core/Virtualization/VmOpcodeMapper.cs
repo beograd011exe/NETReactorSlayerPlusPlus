@@ -31,6 +31,9 @@ namespace NETReactorSlayer.Core.Virtualization
         // The interpreter switch has 176 cases; the VM's own helper switches have fewer than 20.
         private const int MinHandlers = 100;
 
+        // Handlers of an interpreter that is still encrypted all look alike; a readable one has 70+ meanings.
+        private const int MinSemantics = 30;
+
         private readonly MethodDef _interpreter;
         private readonly Dictionary<Instruction, int> _index = new();
         private TypeDef _intValue;
@@ -59,7 +62,8 @@ namespace NETReactorSlayer.Core.Virtualization
                                                                  targets.Count >= MinHandlers) is { } dispatch)
                 {
                     var map = new VmOpcodeMapper(method).Map((IList<Instruction>)dispatch.Operand);
-                    if (map.Count > (best?.Count ?? 0))
+                    if (map.Count > (best?.Count ?? 0) &&
+                        map.Values.Select(x => x.ToString()).Distinct().Count() >= MinSemantics)
                         best = map;
                 }
             }
@@ -440,6 +444,20 @@ namespace NETReactorSlayer.Core.Virtualization
             return seen.Select(x => instructions[x]).Where(x => x.OpCode.Code != Code.Nop).ToList();
         }
 
+        /// <summary>
+        ///     The array of a slot access: the first "this.array" followed by its index, which is either a local or
+        ///     "(int)this.operand". Some builds declare the field as object, so its type says nothing.
+        /// </summary>
+        internal static IField IndexedField(IList<Instruction> code)
+        {
+            for (var i = 0; i + 1 < code.Count; i++)
+                if (code[i].OpCode.Code == Code.Ldfld &&
+                    (code[i + 1].IsLdloc() || i + 3 < code.Count && code[i + 1].IsLdarg() &&
+                        code[i + 2].OpCode.Code == Code.Ldfld && code[i + 3].OpCode.Code == Code.Unbox_Any))
+                    return code[i].Operand as IField;
+            return null;
+        }
+
         /// <summary>One interpreter case, reduced to the facts the classifier looks at.</summary>
         private sealed class Handler
         {
@@ -533,13 +551,7 @@ namespace NETReactorSlayer.Core.Virtualization
 
             public bool CallsOwnReturning(string type) => Own.Any(x => x.MethodSig.RetType.FullName == type);
 
-            /// <summary>
-            ///     The array of a slot access: the first "this.array, index" pair. Some builds declare the field as
-            ///     object, so its type says nothing.
-            /// </summary>
-            public IField SlotArray() => Code.Where((x, i) => x.OpCode.Code == dnlib.DotNet.Emit.Code.Ldfld &&
-                                                             i + 1 < Code.Count && Code[i + 1].IsLdloc())
-                .Select(x => x.Operand).OfType<IField>().FirstOrDefault();
+            public IField SlotArray() => IndexedField(Code);
         }
     }
 

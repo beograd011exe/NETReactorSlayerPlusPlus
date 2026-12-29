@@ -128,7 +128,14 @@ namespace NETReactorSlayer.Core.Virtualization
         public static bool TryParse(byte[] data, out VmModule module, out string error)
         {
             if (TryParseLayout(data, out module, out error))
+            {
+                // Some builds shuffle the numbers without the flag byte; the operand kinds give them away.
+                var table = module.OpTable;
+                module.ShuffledOpcodes = module.Methods.SelectMany(x => x.Instructions).Any(x =>
+                    VmOps.OperandKind(x.Op) is { } kind && (VmOperandKind)table[x.Op] != kind);
                 return true;
+            }
+
             // The parser rejects trailing or missing bytes, so a wrong guess about the flag cannot pass.
             if (data == null || data.Length < 9 || data[0] > 1 ||
                 !TryParseLayout(data.Skip(1).ToArray(), out module, out _))

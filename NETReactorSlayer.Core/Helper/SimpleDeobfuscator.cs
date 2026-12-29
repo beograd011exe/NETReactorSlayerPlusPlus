@@ -42,6 +42,9 @@ namespace NETReactorSlayer.Core.Helper
             });
         }
 
+        /// <summary>Lets <see cref="Deobfuscate(MethodDef)" /> process a method again whose body was replaced.</summary>
+        public static void Forget(MethodDef method) => DeobfuscatorFlags.Remove(method);
+
         public static void DeobfuscateBlocks(MethodDef method)
         {
             try

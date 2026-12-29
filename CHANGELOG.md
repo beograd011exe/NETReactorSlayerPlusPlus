@@ -1,6 +1,12 @@
 # CHANGELOG
 All releases are documented in this file.
 
+## Unreleased
+### :wrench: Changes:
+- Stack VM: builds that shuffle the opcode numbers without a flag byte are recognised by their operand kinds, and `ldarg`/`ldloc` handlers that index with the operand directly are identified.
+- Control flow: runs again after devirtualization when the arithmetic fields are set by a virtualized initializer.
+- Renamer: type arguments of attributes (`LicenseProvider(typeof(...))`) kept their old name when types had been removed, and the output threw `TypeLoadException`.
+
 ## [v7.0.3 — NETReactorSlayer++](https://github.com/beograd011exe/NETReactorSlayerPlusPlus/compare/v7.0.2...v7.0.3)
 > December 28, 2026
 ### :wrench: Changes:

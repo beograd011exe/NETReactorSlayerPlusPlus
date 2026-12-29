@@ -111,6 +111,7 @@ namespace NETReactorSlayer.Core.Stages
                     var body = devirtualizer.Translate(index, stub.Key);
                     stub.Key.FreeMethodBody();
                     stub.Key.Body = body;
+                    SimpleDeobfuscator.Forget(stub.Key);
                     restored++;
                 }
                 catch (Exception ex)

@@ -28,6 +28,9 @@ namespace NETReactorSlayer.Core.Stages
         public void Run(IContext context)
         {
             Context = context;
+            if (_hasRun && !(_fieldsMissing && CodeVirtualization.RestoredMethods > 0))
+                return;
+            _hasRun = true;
             if (_fields.Count == 0)
                 Initialize();
             long count = 0;
@@ -104,6 +107,7 @@ namespace NETReactorSlayer.Core.Stages
             FindFieldsStatically();
             if (_fields.Count < 1)
                 FindFieldsDynamically();
+            _fieldsMissing = _fields.Count < 1;
         }
 
         private void FindFieldsStatically()
@@ -261,5 +265,6 @@ namespace NETReactorSlayer.Core.Stages
 
         private IContext Context { get; set; }
         private readonly Dictionary<IField, int> _fields = new();
+        private static bool _hasRun, _fieldsMissing;
     }
 }

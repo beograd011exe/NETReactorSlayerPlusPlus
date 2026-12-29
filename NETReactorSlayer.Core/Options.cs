@@ -227,6 +227,9 @@ namespace NETReactorSlayer.Core
             // interpreter is recognised by its type tokens, so those have to be restored before.
             new TokenDeobfuscator(),
             new CodeVirtualization(),
+            // Again, for builds whose arithmetic fields are set by a virtualized initializer. Does nothing when
+            // the first run already knew the fields.
+            new ControlFlowDeobfuscator(),
             new StringDecrypter(),
             new ResourceResolver(),
             new AssemblyResolver(),

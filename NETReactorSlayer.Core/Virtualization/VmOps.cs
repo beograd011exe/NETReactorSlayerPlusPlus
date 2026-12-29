@@ -66,6 +66,29 @@ namespace NETReactorSlayer.Core.Virtualization
         /// <summary>The CIL instruction a canonical opcode stands for, or null when it needs its own translation.</summary>
         public static OpCode Direct(byte op) => Cil.TryGetValue(op, out var opCode) ? opCode : null;
 
+        /// <summary>The operand a canonical opcode carries, or null when the opcode does not settle it.</summary>
+        public static VmOperandKind? OperandKind(byte op)
+        {
+            if (Direct(op) is { } direct)
+                return direct.OperandType == OperandType.InlineNone ? VmOperandKind.None : VmOperandKind.Int32;
+            return op switch
+            {
+                13 => VmOperandKind.Switch,
+                63 => VmOperandKind.Int64,
+                71 => VmOperandKind.Double,
+                78 => VmOperandKind.Single,
+                // ldarg, starg, ldarga, ldloc, stloc, ldloca, ldc.i4, ldstr, br, brtrue, brfalse, leave
+                11 or 132 or 123 or 37 or 10 or 152 or 166 or 128 or 100 or 142 or 40 or 158 => VmOperandKind.Int32,
+                // call, callvirt, newobj, ld/st(s)fld(a), ldftn, ldvirtftn, newarr, isinst, unbox.any
+                117 or 90 or 88 or 42 or 26 or 129 or 126 or 80 or 153 or 164 or 145 or 98 or 57 or 109 =>
+                    VmOperandKind.Int32,
+                // dup, pop, ldnull, ret, throw, ldlen, stelem
+                7 or 89 or 62 or 41 or 165 or 46 or 3 or 29 or 43 or 47 or 48 or 103 or 136 or 146 =>
+                    VmOperandKind.None,
+                _ => null
+            };
+        }
+
         private static readonly Dictionary<byte, string> Names = new()
         {
             { 3, "stelem" }, // alias of 146

@@ -32,7 +32,7 @@ GUI             |  CLI
 - [Troubleshooting](#troubleshooting)
 - [Limitations](#limitations)
 - [Binaries / documentation](#binaries--documentation)
-- [Contribution / donation](#contribution--donation)
+- [Contribution](#contribution)
 - [Credits](#credits)
 - [License](#license)
 
@@ -326,11 +326,9 @@ src/
 Get the latest stable version from [GitHub releases](https://github.com/beograd011exe/NETReactorSlayerPlusPlus/releases/latest).  
 Full build history and CI artifacts are available on the [Actions page](https://github.com/beograd011exe/NETReactorSlayerPlusPlus/actions).
 
-## Contribution / donation
+## Contribution
 
 Want to contribute to this project? Feel free to open a [pull request](https://github.com/beograd011exe/NETReactorSlayerPlusPlus/pulls).
-
-<a href="https://codestrikers.sellix.io/"> <img src="https://user-images.githubusercontent.com/53654076/192194815-94455dd4-5a6d-4764-877e-f51c65da7d8c.png" width="200"></img> </a>
 
 ## Credits
 
