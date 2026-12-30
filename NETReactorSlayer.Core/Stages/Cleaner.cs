@@ -168,6 +168,18 @@ namespace NETReactorSlayer.Core.Stages
 
             var keptMethods = new List<MethodDef>();
             var keptTypes = new List<TypeDef>();
+
+            // Custom attributes can reference a NE runtime type that surviving code still needs at run time:
+            // e.g. [LicenseProvider(typeof(<NE license provider>))] on the VB entry type. KeepStillReferenced
+            // only inspects IL operands, so without this pass Cleaner deletes the provider (and its nested
+            // License implementation) and LicenseManager.Validate throws LicenseException on startup.
+            foreach (var attrType in AttributeReferencedTypes())
+            {
+                for (var t = attrType; t != null; t = t.DeclaringType)
+                    if (dyingTypes.Remove(t))
+                        keptTypes.Add(t);
+            }
+
             bool changed;
             do
             {
@@ -202,6 +214,49 @@ namespace NETReactorSlayer.Core.Stages
                 $"Kept {keptMethods.Count} obfuscator method(s) and {keptTypes.Count} type(s) still referenced by code: " +
                 string.Join(", ", keptMethods.Select(x => $"0x{x.MDToken.Raw:X8}")
                     .Concat(keptTypes.Select(x => $"0x{x.MDToken.Raw:X8}")).Take(20)));
+        }
+
+        private IEnumerable<TypeDef> AttributeReferencedTypes()
+        {
+            var result = new List<TypeDef>();
+            void Scan(CustomAttributeCollection attrs)
+            {
+                if (attrs == null)
+                    return;
+                foreach (var attr in attrs)
+                    try
+                    {
+                        foreach (var arg in attr.ConstructorArguments)
+                        {
+                            var tr = arg.Value switch
+                            {
+                                TypeDef td => td,
+                                ITypeDefOrRef it => it,
+                                ClassSig cs => cs.TypeDefOrRef,
+                                ValueTypeSig vs => vs.TypeDefOrRef,
+                                _ => null
+                            };
+                            if (tr?.ResolveTypeDef() is TypeDef resolved)
+                                result.Add(resolved);
+                        }
+                    }
+                    catch { }
+            }
+
+            Scan(Context.Module.Assembly?.CustomAttributes);
+            Scan(Context.Module.CustomAttributes);
+            foreach (var type in Context.Module.GetTypes())
+            {
+                Scan(type.CustomAttributes);
+                foreach (var field in type.Fields) Scan(field.CustomAttributes);
+                foreach (var prop in type.Properties) Scan(prop.CustomAttributes);
+                foreach (var evt in type.Events) Scan(evt.CustomAttributes);
+                foreach (var method in type.Methods)
+                {
+                    Scan(method.CustomAttributes);
+                }
+            }
+            return result;
         }
 
         private IMemberRef LocalMember(object operand)

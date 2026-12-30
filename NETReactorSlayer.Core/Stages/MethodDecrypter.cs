@@ -17,6 +17,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using de4dot.blocks;
 using dnlib.DotNet;
 using dnlib.DotNet.Emit;
@@ -52,7 +53,8 @@ namespace NETReactorSlayer.Core.Stages
 
                 Context.Info.NecroBit = true;
                 Context.Info.Profile.NecroBitDetected = true;
-                Context.Info.Profile.NecroBitGeneration = _necroBit77 ? "7.x body table" : "legacy native";
+                Context.Info.Profile.NecroBitGeneration = _necroBit77 ? "7.x body table"
+                    : _necroBit65 ? "6.5 body table" : "legacy native";
                 Context.Info.Profile.NecroBitBodiesRestored = _restoredBodies;
                 Cleaner.AddResourceToBeRemoved(_encryptedResource.EmbeddedResource);
                 Cleaner.AddCallToBeRemoved(_encryptedResource.DecrypterMethod);
@@ -285,6 +287,11 @@ namespace NETReactorSlayer.Core.Stages
         {
             var dumpedMethods = new DumpedMethods();
             XorEncrypt(bytes, GetXorKey(_encryptedResource.DecrypterMethod));
+
+            // NE 6.5 (DecrypterV2 / V6X) uses a different body-table layout from 7.x and from
+            // the legacy 4.x/6.x parsers below, with a MurmurHash3-finalizer keystream.
+            if (TryRestoreNecroBit65(bytes))
+                return true;
 
             // NET Reactor 7.x uses a two-section body table the legacy parser below does not understand.
             // Try it first; it only reloads after a full dry-run validates, so a non-7.x blob falls through.
@@ -634,6 +641,385 @@ namespace NETReactorSlayer.Core.Stages
             }
         }
 
+        // NET Reactor 6.5 (DecrypterV2 / V6X) body table. Unlike 7.x it does not use the two-section
+        // MurmurHash3 header; its 32-byte header, per-body 12-byte header and entry count are XORed with
+        // JGl(seed, idx, ctr) = MurmurHash3 finalizer(seed, idx, ctr) | 0x40000000, with fixed seeds/indices
+        // read from the decrypter (0x06006425 on Mastro 8.0.2). Bodies and local-signature patches follow.
+        // Dynamic recovery reads NE's own runtime Hashtable of decrypted bodies and then the bodies its native
+        // initializer decrypts in place in the loaded image (methods outside the hashtable); the static parser
+        // is the --static-only fallback.
+        private bool TryRestoreNecroBit65(byte[] bytes)
+        {
+            try
+            {
+                if (bytes == null || bytes.Length < 0x40)
+                    return false;
+
+                var bodies = TryDumpNecroBit65RuntimeBodies() ?? ParseNecroBit65Bodies(bytes);
+                if (bodies == null || bodies.Count < 100)
+                    return false;
+
+                var sigPatches = FindNecroBit65SigPatches(bytes);
+                var methodTable = Context.PeImage.Metadata.TablesStream.MethodTable;
+                var rvaToIndex = new Dictionary<uint, int>((int)methodTable.Rows);
+                var rowOffset = (uint)methodTable.StartOffset;
+                for (var i = 0; i < methodTable.Rows; i++)
+                {
+                    var rva = Context.PeImage.OffsetReadUInt32(rowOffset);
+                    rowOffset += methodTable.RowSize;
+                    if (rva == 0)
+                        continue;
+                    rvaToIndex[rva] = i;
+                    var ilRva = rva;
+                    if ((Context.PeImage.ReadByte(rva) & 3) == 2)
+                        ilRva += 1U;
+                    else
+                        ilRva += (uint)(4 * (Context.PeImage.ReadByte(rva + 1U) >> 4));
+                    rvaToIndex[ilRva] = i;
+                }
+
+                var dumpedMethods = new DumpedMethods();
+                var restoredIdx = new HashSet<int>();
+                foreach (var entry in bodies)
+                {
+                    var ilRva = entry.Key;
+                    var code = entry.Value;
+                    if (!rvaToIndex.TryGetValue(ilRva, out var idx))
+                        continue;
+                    try
+                    {
+                        var dumpedMethod = new DumpedMethod();
+                        Context.PeImage.ReadMethodTableRowTo(dumpedMethod, MDToken.ToRID((uint)(0x06000001 + idx)));
+                        dumpedMethod.code = code;
+                        var reader = Context.PeImage.Reader;
+                        reader.Position = Context.PeImage.RvaToOffset(dumpedMethod.mdRVA);
+                        var header = MethodBodyParser.ParseMethodBody(ref reader, out _, out dumpedMethod.extraSections);
+                        Context.PeImage.UpdateMethodHeaderInfo(dumpedMethod, header);
+                        if (sigPatches.TryGetValue(dumpedMethod.mdRVA, out var sigTok))
+                            dumpedMethod.mhLocalVarSigTok = sigTok;
+                        dumpedMethods.Add(dumpedMethod);
+                        restoredIdx.Add(idx);
+                        _restoredBodies++;
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                // NE 6.5 keeps a second group of methods out of the hashtable: their bodies are decrypted
+                // straight into the loaded image by the native initializer (methods with EH clauses, generic
+                // helpers such as the VB My.Forms Create__Instance__). The hashtable only serves the JIT hook,
+                // so those methods would otherwise stay as their on-disk stubs (e.g. "ldnull; ret").
+                RecoverNecroBit65InMemoryBodies(dumpedMethods, restoredIdx);
+
+                if (dumpedMethods.Count < 100)
+                {
+                    _restoredBodies = 0;
+                    return false;
+                }
+
+                using (Context.Module)
+                    Context.Module = Context.AssemblyModule.Reload(
+                        Context.ModuleBytes, CreateDumpedMethodsRestorer(dumpedMethods), null);
+                _necroBit65 = true;
+                return true;
+            }
+            catch
+            {
+                _restoredBodies = 0;
+                return false;
+            }
+        }
+
+        private static uint NecroBit65Key(int seed, int idx, int ctr)
+        {
+            var num = unchecked((uint)(-1556008596 ^ (seed + 1) * -1640531527 ^
+                                        (idx + 3) * -2048144789 ^ (ctr + 7) * -1028477387));
+            var num2 = unchecked((num ^ (num >> 16)) * 2146121005u);
+            var num3 = unchecked((num2 ^ (num2 >> 15)) * (uint)-2073254261);
+            return unchecked((num3 ^ (num3 >> 16)) | 0x40000000u);
+        }
+
+        // NE 6.5 installs the bodies served through its JIT hook in a static Hashtable keyed by HINSTANCE + ILCode
+        // RVA when its module initializer runs. Reading it gives the exact IL of those methods; the methods it does
+        // not cover are decrypted into the loaded image instead (see RecoverNecroBit65InMemoryBodies).
+        private Dictionary<uint, byte[]> TryDumpNecroBit65RuntimeBodies()
+        {
+            if (Context.Options.StaticOnly || Context.Assembly == null)
+                return null;
+            try
+            {
+                var module = Context.Assembly.ManifestModule;
+                try { System.Runtime.CompilerServices.RuntimeHelpers.RunModuleConstructor(module.ModuleHandle); }
+                catch { }
+                var hinstance = System.Runtime.InteropServices.Marshal.GetHINSTANCE(module).ToInt64();
+                var result = new Dictionary<uint, byte[]>();
+                var types = new List<Type>();
+                try { types.AddRange(Context.Assembly.GetTypes()); }
+                catch (ReflectionTypeLoadException ex) { types.AddRange(ex.Types.Where(t => t != null)); }
+                foreach (var type in types)
+                foreach (var field in type.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))
+                {
+                    if (field.FieldType != typeof(System.Collections.Hashtable))
+                        continue;
+                    var table = field.GetValue(null) as System.Collections.Hashtable;
+                    if (table == null || table.Count < 100)
+                        continue;
+                    result.Clear();
+                    foreach (System.Collections.DictionaryEntry entry in table)
+                    {
+                        long key;
+                        if (entry.Key is long l) key = l;
+                        else if (entry.Key is int i32) key = i32;
+                        else continue;
+                        var rva = key - hinstance;
+                        if (rva < 0 || rva > int.MaxValue)
+                            continue;
+                        var data = FindBodyBytes(entry.Value);
+                        if (data != null && data.Length > 0 && data.Length < 1 << 20)
+                            result[(uint)rva] = data;
+                    }
+                    if (result.Count >= 100)
+                        return result;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static byte[] FindBodyBytes(object value)
+        {
+            if (value == null)
+                return null;
+            foreach (var field in value.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                if (field.FieldType == typeof(byte[]))
+                    return field.GetValue(value) as byte[];
+            return null;
+        }
+
+        // NE 6.5 leaves methods with exception handlers and generic methods out of the JIT-hook hashtable:
+        // the native initializer decrypts their bodies directly into the loaded image when the module
+        // constructor runs (in-place: fat header, IL, EH tables). Reading the image at HINSTANCE + RVA after
+        // the loader ran recovers them. Methods already restored from the hashtable are skipped: for some of
+        // those NE leaves a decoy trivial body in memory ("nop; nop; ldc.i4.0; ret") while the JIT hook serves
+        // the real body from the hashtable.
+        private int RecoverNecroBit65InMemoryBodies(DumpedMethods dumpedMethods, HashSet<int> restoredIdx)
+        {
+            if (Context.Options.StaticOnly || Context.Assembly == null)
+                return 0;
+            try
+            {
+                var module = Context.Assembly.ManifestModule;
+                var hinstance = System.Runtime.InteropServices.Marshal.GetHINSTANCE(module).ToInt64();
+                if (hinstance == 0 || hinstance == -1)
+                    return 0;
+
+                var methodTable = Context.PeImage.Metadata.TablesStream.MethodTable;
+                var rowOffset = (uint)methodTable.StartOffset;
+                var recovered = 0;
+                for (var i = 0; i < methodTable.Rows; i++)
+                {
+                    var rva = Context.PeImage.OffsetReadUInt32(rowOffset);
+                    rowOffset += methodTable.RowSize;
+                    if (rva == 0 || restoredIdx.Contains(i))
+                        continue;
+                    try
+                    {
+                        var raw = ReadNecroBit65MemoryBody(hinstance, rva);
+                        if (raw == null || raw.Length <= 5)
+                            continue;
+                        // Only bodies the native initializer rewrote differ from the on-disk stub.
+                        if (raw.SequenceEqual(Context.PeImage.ReadBytes(rva, raw.Length)))
+                            continue;
+                        var reader = ByteArrayDataReaderFactory.CreateReader(raw);
+                        var header = MethodBodyParser.ParseMethodBody(ref reader, out var code, out var extraSections);
+                        // Tiny bodies are NE's placeholder stubs, not real code (ret / nop; ret).
+                        if (code.Length <= 4)
+                            continue;
+                        var dumpedMethod = new DumpedMethod();
+                        Context.PeImage.ReadMethodTableRowTo(dumpedMethod, MDToken.ToRID((uint)(0x06000001 + i)));
+                        dumpedMethod.code = code;
+                        dumpedMethod.extraSections = extraSections;
+                        Context.PeImage.UpdateMethodHeaderInfo(dumpedMethod, header);
+                        dumpedMethod.mhLocalVarSigTok = header.LocalVarSigTok;
+                        dumpedMethods.Add(dumpedMethod);
+                        recovered++;
+                        _restoredBodies++;
+                    }
+                    catch { }
+                }
+                return recovered;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        // Copies one in-memory method body (header + IL + extra sections) out of the loaded image.
+        private static byte[] ReadNecroBit65MemoryBody(long baseAddress, uint rva)
+        {
+            var ptr = new IntPtr(baseAddress + rva);
+            var b0 = System.Runtime.InteropServices.Marshal.ReadByte(ptr);
+            int headerSize, codeSize, flags;
+            if ((b0 & 3) == 2)
+            {
+                headerSize = 1;
+                codeSize = b0 >> 2;
+                flags = 2;
+            }
+            else if ((b0 & 7) == 3)
+            {
+                headerSize = 12;
+                flags = System.Runtime.InteropServices.Marshal.ReadInt16(ptr) & 0xFFFF;
+                codeSize = System.Runtime.InteropServices.Marshal.ReadInt32(ptr, 4);
+            }
+            else
+                return null;
+            if (codeSize < 0 || codeSize > 1 << 20)
+                return null;
+
+            var total = headerSize + codeSize;
+            if (flags != 2 && (flags & 8) != 0)
+            {
+                var pos = (total + 3) & ~3;
+                for (var guard = 0; guard < 64; guard++)
+                {
+                    var kind = System.Runtime.InteropServices.Marshal.ReadByte(ptr, pos);
+                    if ((kind & 1) == 0)
+                        return null;
+                    int len;
+                    if ((kind & 0x40) != 0)
+                    {
+                        var size = System.Runtime.InteropServices.Marshal.ReadByte(ptr, pos + 1) |
+                                   (System.Runtime.InteropServices.Marshal.ReadByte(ptr, pos + 2) << 8) |
+                                   (System.Runtime.InteropServices.Marshal.ReadByte(ptr, pos + 3) << 16);
+                        len = 4 + size / 24 * 24;
+                    }
+                    else
+                    {
+                        len = 4 + System.Runtime.InteropServices.Marshal.ReadByte(ptr, pos + 1) / 12 * 12;
+                    }
+                    pos += len;
+                    if ((kind & 0x80) == 0)
+                        break;
+                    pos = (pos + 3) & ~3;
+                }
+                total = pos;
+            }
+            if (total <= 0 || total > 1 << 22)
+                return null;
+            var raw = new byte[total];
+            System.Runtime.InteropServices.Marshal.Copy(ptr, raw, 0, total);
+            return raw;
+        }
+
+        private Dictionary<uint, uint> FindNecroBit65SigPatches(byte[] bytes)
+        {
+            var patches = new Dictionary<uint, uint>();
+            var methodTable = Context.PeImage.Metadata.TablesStream.MethodTable;
+            var rvaToIndex = new HashSet<uint>();
+            var rowOffset = (uint)methodTable.StartOffset;
+            for (var i = 0; i < methodTable.Rows; i++)
+            {
+                var rva = Context.PeImage.OffsetReadUInt32(rowOffset);
+                rowOffset += methodTable.RowSize;
+                if (rva != 0)
+                    rvaToIndex.Add(rva);
+            }
+            for (var p = 0x20; p + 12 <= bytes.Length; p += 4)
+            {
+                var rva = BitConverter.ToUInt32(bytes, p);
+                var size = BitConverter.ToUInt32(bytes, p + 4);
+                var tok = BitConverter.ToUInt32(bytes, p + 8);
+                if (size == 4 && (tok >> 24) == 0x11 && rva >= 8 && rvaToIndex.Contains(rva - 8))
+                    patches[rva - 8] = tok;
+            }
+            return patches;
+        }
+
+        private static Dictionary<uint, byte[]> ParseNecroBit65Bodies(byte[] bytes)
+        {
+            var masks = new[]
+            {
+                1u ^ NecroBit65Key(5, 1, 2),
+                2u ^ NecroBit65Key(5, 2, 2),
+                0u ^ NecroBit65Key(5, 0, 2)
+            };
+            bool Decode(int pos, out uint a, out uint b, out uint rva)
+            {
+                a = b = rva = 0;
+                if (pos < 0 || pos + 12 > bytes.Length)
+                    return false;
+                a = BitConverter.ToUInt32(bytes, pos) ^ masks[0];
+                b = BitConverter.ToUInt32(bytes, pos + 4) ^ masks[1];
+                rva = BitConverter.ToUInt32(bytes, pos + 8) ^ masks[2];
+                return rva >= 0x2000 && rva < 0x6900000 && b < 100000 && a < 1000000 &&
+                       pos + 12 + b + 2 <= bytes.Length && IsLikelyIlStart(bytes[pos + 12]);
+            }
+
+            var start = -1;
+            for (var scan = 0x20; scan + 64 < bytes.Length; scan += 4)
+                if (Decode(scan, out _, out _, out _) && Decode(scan + 40, out _, out _, out _))
+                {
+                    start = scan;
+                    break;
+                }
+            if (start < 0)
+                return null;
+
+            var bodies = new Dictionary<uint, byte[]>();
+            var p = start;
+            while (p + 12 <= bytes.Length)
+            {
+                if (!Decode(p, out _, out var b, out var rva))
+                {
+                    var next = -1;
+                    for (var q = p + 1; q + 12 <= bytes.Length; q++)
+                        if (Decode(q, out _, out _, out _)) { next = q; break; }
+                    if (next < 0)
+                        break;
+                    p = next;
+                    continue;
+                }
+                var length = -1;
+                foreach (var delta in new[] { 0, -2, 2, -4, 4 })
+                {
+                    var candidate = (int)b + delta;
+                    if (candidate < 0 || p + 12 + candidate > bytes.Length)
+                        continue;
+                    if (Decode(p + 12 + candidate, out _, out _, out _))
+                    {
+                        length = candidate;
+                        break;
+                    }
+                }
+                if (length < 0)
+                {
+                    p += 12 + (int)b + 2;
+                    continue;
+                }
+                if (!bodies.ContainsKey(rva))
+                {
+                    var code = new byte[length];
+                    Array.Copy(bytes, p + 12, code, 0, length);
+                    bodies[rva] = code;
+                }
+                p += 12 + length;
+            }
+            return bodies.Count >= 100 ? bodies : null;
+        }
+
+        private static bool IsLikelyIlStart(byte op)
+        {
+            return op == 0x00 || op == 0x02 || op == 0x03 || op == 0x04 || op == 0x06 ||
+                   op == 0x14 || op == 0x16 || op == 0x17 || op == 0x1a || op == 0x1b ||
+                   op == 0x20 || op == 0x25 || op == 0x26 || op == 0x28 || op == 0x2b ||
+                   op == 0x2c || op == 0x2d || op == 0x30 || op == 0x31 || op == 0x38 ||
+                   op == 0x39 || op == 0x3a || op == 0x42 || op == 0x7b || op == 0x7d ||
+                   op == 0x7e || op == 0x8d || op == 0x90 || op == 0xfe;
+        }
+
         private static byte[] Slice(byte[] source, int start, int length)
         {
             var result = new byte[length];
@@ -644,6 +1030,7 @@ namespace NETReactorSlayer.Core.Stages
         private bool _loaderRan;
         private bool _loaderFailed;
         private bool _necroBit77;
+        private bool _necroBit65;
 
         // NET Reactor only assembles an exception-handler method's handler table in memory, at load time, so it is
         // not in the static resource. Running the protected module's initializer lets NE's loader build it, after
