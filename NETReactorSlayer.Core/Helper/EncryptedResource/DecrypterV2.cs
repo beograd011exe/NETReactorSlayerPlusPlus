@@ -11,10 +11,10 @@ internal partial class EncryptedResource
 {
     private class DecrypterV2 : IDecrypter
     {
-        public DecrypterV2(MethodDef method)
+        public DecrypterV2(MethodDef method, MethodDef keyMethod = null)
         {
-            _key = GetDecryptionKey(method);
-            _iv = GetDecryptionIV(method);
+            _key = GetDecryptionKey(keyMethod ?? method);
+            _iv = GetDecryptionIV(keyMethod ?? method);
             _decrypterMethod = method;
             _locals = new List<Local>(_decrypterMethod.Body.Variables);
             if (!Initialize())

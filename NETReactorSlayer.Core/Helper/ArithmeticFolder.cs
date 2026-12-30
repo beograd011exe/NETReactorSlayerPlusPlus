@@ -13,6 +13,7 @@
     along with NETReactorSlayer.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using dnlib.DotNet;
@@ -43,17 +44,17 @@ namespace NETReactorSlayer.Core.Helper
             if (method?.Body?.Instructions == null || method.Body.Instructions.Count == 0)
                 return 0;
 
+            // Folding only ever deletes instructions that are not targets, so the set stays valid throughout.
             var body = method.Body;
+            var targets = CollectTargets(body);
             var total = 0;
-            bool changed;
+            int changed;
             do
             {
-                var targets = CollectTargets(body);
-                changed = FoldOpaquePredicate(body, targets) || FoldStringLength(body, targets) ||
-                          FoldIdentity(body, targets) || FoldUnary(body, targets) || FoldBinary(body, targets);
-                if (changed)
-                    total++;
-            } while (changed);
+                changed = FoldOpaquePredicate(body, targets) + FoldStringLength(body, targets) +
+                          FoldIdentity(body, targets) + FoldUnary(body, targets) + FoldBinary(body, targets);
+                total += changed;
+            } while (changed > 0);
 
             return total;
         }
@@ -73,9 +74,10 @@ namespace NETReactorSlayer.Core.Helper
             return targets;
         }
 
-        private static bool FoldBinary(CilBody body, HashSet<Instruction> targets)
+        private static int FoldBinary(CilBody body, HashSet<Instruction> targets)
         {
             var instrs = body.Instructions;
+            var count = 0;
             for (var i = 0; i + 2 < instrs.Count; i++)
             {
                 if (!instrs[i].IsLdcI4() || !instrs[i + 1].IsLdcI4())
@@ -89,10 +91,11 @@ namespace NETReactorSlayer.Core.Helper
                 SetLdcI4(instrs[i], result);
                 instrs.RemoveAt(i + 2);
                 instrs.RemoveAt(i + 1);
-                return true;
+                count++;
+                i = Math.Max(-1, i - 3);
             }
 
-            return false;
+            return count;
         }
 
         /// <summary>
@@ -100,9 +103,10 @@ namespace NETReactorSlayer.Core.Helper
         /// cancelled invariant masks left behind once a flattening base is set to 0. Only the literal <c>ldc.i4 0</c>
         /// and its operator are deleted, never <c>a</c>, so nothing with a side effect is dropped.
         /// </summary>
-        private static bool FoldIdentity(CilBody body, HashSet<Instruction> targets)
+        private static int FoldIdentity(CilBody body, HashSet<Instruction> targets)
         {
             var instrs = body.Instructions;
+            var count = 0;
             for (var i = 0; i + 1 < instrs.Count; i++)
             {
                 if (!instrs[i].IsLdcI4() || instrs[i].GetLdcI4Value() != 0)
@@ -114,15 +118,17 @@ namespace NETReactorSlayer.Core.Helper
 
                 instrs.RemoveAt(i + 1);
                 instrs.RemoveAt(i);
-                return true;
+                count++;
+                i = Math.Max(-1, i - 3);
             }
 
-            return false;
+            return count;
         }
 
-        private static bool FoldUnary(CilBody body, HashSet<Instruction> targets)
+        private static int FoldUnary(CilBody body, HashSet<Instruction> targets)
         {
             var instrs = body.Instructions;
+            var count = 0;
             for (var i = 0; i + 1 < instrs.Count; i++)
             {
                 if (!instrs[i].IsLdcI4() || targets.Contains(instrs[i + 1]))
@@ -132,10 +138,11 @@ namespace NETReactorSlayer.Core.Helper
 
                 SetLdcI4(instrs[i], result);
                 instrs.RemoveAt(i + 1);
-                return true;
+                count++;
+                i = Math.Max(-1, i - 3);
             }
 
-            return false;
+            return count;
         }
 
         /// <summary>
@@ -143,9 +150,10 @@ namespace NETReactorSlayer.Core.Helper
         /// are identical, so the result is 0 for every value of x. Matched structurally and guarded by an exact
         /// type match, which keeps it sound without any type-hierarchy analysis.
         /// </summary>
-        private static bool FoldOpaquePredicate(CilBody body, HashSet<Instruction> targets)
+        private static int FoldOpaquePredicate(CilBody body, HashSet<Instruction> targets)
         {
             var instrs = body.Instructions;
+            var count = 0;
             for (var i = 0; i + 7 < instrs.Count; i++)
             {
                 // ldX A ; ldnull ; cgt.un ; ldX A ; isinst T ; ldnull ; cgt.un ; xor
@@ -165,15 +173,17 @@ namespace NETReactorSlayer.Core.Helper
                 SetLdcI4(instrs[i], 0);
                 for (var j = 0; j < 7; j++)
                     instrs.RemoveAt(i + 1);
-                return true;
+                count++;
+                i = Math.Max(-1, i - 3);
             }
 
-            return false;
+            return count;
         }
 
-        private static bool FoldStringLength(CilBody body, HashSet<Instruction> targets)
+        private static int FoldStringLength(CilBody body, HashSet<Instruction> targets)
         {
             var instrs = body.Instructions;
+            var count = 0;
             for (var i = 0; i + 1 < instrs.Count; i++)
             {
                 if (instrs[i].OpCode.Code != Code.Ldstr || instrs[i].Operand is not string text)
@@ -185,7 +195,9 @@ namespace NETReactorSlayer.Core.Helper
                 {
                     SetLdcI4(instrs[i + 1], text.Length);
                     instrs.RemoveAt(i + 2);
-                    return true;
+                    count++;
+                    i = Math.Max(-1, i - 3);
+                    continue;
                 }
 
                 // ldstr S ; callvirt get_Length  (S is consumed by the call)
@@ -193,11 +205,13 @@ namespace NETReactorSlayer.Core.Helper
                 {
                     SetLdcI4(instrs[i], text.Length);
                     instrs.RemoveAt(i + 1);
-                    return true;
+                    count++;
+                    i = Math.Max(-1, i - 3);
+                    continue;
                 }
             }
 
-            return false;
+            return count;
         }
 
         private static bool IsGetLength(Instruction instr) =>

@@ -216,5 +216,53 @@ namespace NETReactorSlayer.Tests
             Assert.Equal(5, method.Body.Instructions.Count);
             Assert.Contains(method.Body.Instructions, x => x.OpCode.Code == Code.Ldloca);
         }
+
+        // NE 6.5 keeps the state in a UInt32 field of a dummy struct local.
+        [Theory]
+        [InlineData(false, 3)]
+        [InlineData(true, 0)] // the whole struct is read somewhere: leave it alone
+        public void StructFieldStateBecomesPlainLocal(bool escapes, int expected)
+        {
+            var module = new ModuleDefUser("t");
+            var type = new TypeDefUser("Ns", "S", module.CorLibTypes.GetTypeRef("System", "ValueType"));
+            var field = new FieldDefUser("f", new FieldSig(module.CorLibTypes.UInt32), FieldAttributes.Public);
+            type.Fields.Add(field);
+            module.Types.Add(type);
+            var method = new MethodDefUser("M", MethodSig.CreateStatic(module.CorLibTypes.Void, module.CorLibTypes.Int32),
+                MethodAttributes.Static | MethodAttributes.Public);
+            module.GlobalType.Methods.Add(method);
+            var body = method.Body = new CilBody();
+            var state = body.Variables.Add(new Local(new ValueTypeSig(type)));
+            var ret = OpCodes.Ret.ToInstruction();
+            var store = OpCodes.Ldloca.ToInstruction(state);
+            var dispatch = OpCodes.Ldloca.ToInstruction(state);
+            foreach (var instr in new[]
+                     {
+                         OpCodes.Ldloca.ToInstruction(state), OpCodes.Initobj.ToInstruction(type),
+                         store, OpCodes.Ldarg_0.ToInstruction(), OpCodes.Ldc_I4_5.ToInstruction(),
+                         OpCodes.Xor.ToInstruction(), OpCodes.Stfld.ToInstruction(field),
+                         dispatch, OpCodes.Ldfld.ToInstruction(field), OpCodes.Switch.ToInstruction(new[] { ret, store }),
+                         OpCodes.Br.ToInstruction(dispatch), ret
+                     })
+                body.Instructions.Add(instr);
+            if (escapes)
+            {
+                body.Instructions.Insert(0, OpCodes.Ldloc.ToInstruction(state));
+                body.Instructions.Insert(1, OpCodes.Pop.ToInstruction());
+            }
+
+            Assert.Equal(expected, AddressStateNormalizer.Normalize(method));
+            if (escapes)
+                return;
+
+            Assert.Equal(new[]
+                {
+                    Code.Ldc_I4_0, Code.Stloc, Code.Ldarg_0, Code.Ldc_I4_5, Code.Xor, Code.Stloc, Code.Ldloc,
+                    Code.Switch, Code.Br, Code.Ret
+                }, body.Instructions.Select(x => x.OpCode.Code));
+            // Jump targets stay valid: they pointed at the ldloca that starts each group.
+            Assert.Same(body.Instructions[2], ((Instruction[])body.Instructions[7].Operand)[1]);
+            Assert.Same(body.Instructions[6], body.Instructions[8].Operand);
+        }
     }
 }

@@ -118,10 +118,49 @@ namespace NETReactorSlayer.Core.Helper
             if (v5.Initialize())
                 return v5;
 
-            if (!DecrypterV2.CouldBeResourceDecrypter(localTypes, AdditionalTypes))
-                return null;
-            try { return new DecrypterV2(DecrypterMethod); }
+            try
+            {
+                if (DecrypterV2.CouldBeResourceDecrypter(localTypes, AdditionalTypes))
+                    return new DecrypterV2(DecrypterMethod);
+
+                IsSplitDecrypter = TryFindSplitDecrypter(DecrypterMethod, out var keyMethod, out var cipherMethod);
+                return IsSplitDecrypter ? new DecrypterV2(cipherMethod, keyMethod) : null;
+            }
             catch { return null; }
+        }
+
+        /// <summary>
+        ///     6.5 spreads the V2 string decrypter over three methods: "string X(int)" opens the resource and calls
+        ///     "void (Stream, int)", which builds the key and IV and hands them to "void (byte[], byte[], byte[])",
+        ///     where the cipher loop lives.
+        /// </summary>
+        internal static bool TryFindSplitDecrypter(MethodDef method, out MethodDef keyMethod,
+            out MethodDef cipherMethod)
+        {
+            keyMethod = cipherMethod = null;
+            if (method?.Body == null || !DotNetUtils.GetCodeStrings(method)
+                    .Any(x => DotNetUtils.GetResource(method.Module, x) is EmbeddedResource))
+                return false;
+
+            foreach (var candidate in DotNetUtils.GetCalledMethods(method.Module, method).Where(x =>
+                         x.HasBody && DotNetUtils.IsMethod(x, "System.Void", "(System.IO.Stream,System.Int32)")))
+            {
+                SimpleDeobfuscator.Deobfuscate(candidate);
+                if (GetDecryptionKey(candidate) == null || ArrayFinder.GetInitializedByteArray(candidate, 16) == null)
+                    continue;
+
+                cipherMethod = DotNetUtils.GetCalledMethods(method.Module, candidate).FirstOrDefault(x =>
+                    x.HasBody && DotNetUtils.IsMethod(x, "System.Void",
+                        "(System.Byte[],System.Byte[],System.Byte[])"));
+                if (cipherMethod == null)
+                    continue;
+
+                SimpleDeobfuscator.Deobfuscate(cipherMethod);
+                keyMethod = candidate;
+                return true;
+            }
+
+            return false;
         }
 
         public static bool IsKnownDecrypter(MethodDef method, IList<string> additionalTypes, bool checkResource)
@@ -233,6 +272,7 @@ namespace NETReactorSlayer.Core.Helper
         }
 
         public MethodDef DecrypterMethod { get; }
+        public bool IsSplitDecrypter { get; private set; }
         public EmbeddedResource EmbeddedResource { get; private set; }
         private IList<string> AdditionalTypes { get; }
         private IDecrypter Decrypter { get; set; }

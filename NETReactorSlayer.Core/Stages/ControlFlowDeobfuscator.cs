@@ -110,14 +110,22 @@ namespace NETReactorSlayer.Core.Stages
             _fieldsMissing = _fields.Count < 1;
         }
 
+        // NE names the holder "<Module>{guid}". It usually has 100+ fields, but only as many as the target needs
+        // (6.5 emitted 27 for a 110 MB app), so the count decides only when the name was changed.
+        internal static bool IsArithmeticFieldHolder(TypeDef type)
+        {
+            if (!type.IsSealed || !type.HasFields)
+                return false;
+            var count = type.Fields.Count(f =>
+                f.FieldType.FullName == "System.Int32" && f.IsAssembly && !f.HasConstant);
+            return count >= (type.Name.StartsWith("<Module>{") ? 1 : 100);
+        }
+
         private void FindFieldsStatically()
         {
             TypeDef typeDef = null;
             foreach (var type in Context.Module.GetTypes().Where(
-                         x => x.IsSealed &&
-                              x.HasFields &&
-                              x.Fields.Count(f =>
-                                  f.FieldType.FullName == "System.Int32" && f.IsAssembly && !f.HasConstant) >= 100))
+                         IsArithmeticFieldHolder))
             {
                 _fields.Clear();
                 foreach (var method in type.Methods.Where(x =>
@@ -162,10 +170,7 @@ namespace NETReactorSlayer.Core.Stages
         {
             TypeDef typeDef = null;
             foreach (var type in Context.Module.GetTypes().Where(
-                         x => x.IsSealed &&
-                              x.HasFields &&
-                              x.Fields.Count(f =>
-                                  f.FieldType.FullName == "System.Int32" && f.IsAssembly && !f.HasConstant) >= 100))
+                         IsArithmeticFieldHolder))
             {
                 if ((Context.Info.NativeStub && Context.Info.NecroBit)
                     || !Context.Info.UsesReflection)
@@ -200,7 +205,7 @@ namespace NETReactorSlayer.Core.Stages
                                 continue;
 
                             var runtimeFields = instance.GetType().GetRuntimeFields().ToList();
-                            if (runtimeFields.Count(x => x.FieldType == typeof(int)) < 100)
+                            if (runtimeFields.All(x => x.FieldType != typeof(int)))
                                 continue;
 
                             foreach (var runtimeField in runtimeFields.Where(x => x.FieldType == typeof(int)))
@@ -221,7 +226,7 @@ namespace NETReactorSlayer.Core.Stages
                         }
                         catch { }
 
-                if (_fields.Count < 100)
+                if (_fields.Count == 0)
                     continue;
                 typeDef = type;
                 break;

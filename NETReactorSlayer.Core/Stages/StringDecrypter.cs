@@ -43,6 +43,9 @@ namespace NETReactorSlayer.Core.Stages
                     if (Find())
                     {
                         _decryptedResource = _encryptedResource.Decrypt();
+                        if (_encryptedResource.IsSplitDecrypter)
+                            _stringOffsets = GetStringOffsets(_decryptedResource) ??
+                                             throw new InvalidOperationException("Invalid string table.");
                         count = InlineStringsStatically();
                         if (count == 0)
                             DumpStringTable();
@@ -125,6 +128,25 @@ namespace NETReactorSlayer.Core.Stages
             }
         }
 
+        // The split decrypter indexes the whole table up front and rejects one that is not consumed exactly.
+        internal static HashSet<int> GetStringOffsets(byte[] table)
+        {
+            var offsets = new HashSet<int>();
+            var offset = 0;
+            while (offset < table.Length)
+            {
+                if (table.Length - offset < 4)
+                    return null;
+                var length = BitConverter.ToInt32(table, offset);
+                if (length < 0 || length > table.Length - offset - 4)
+                    return null;
+                offsets.Add(offset);
+                offset += 4 + length;
+            }
+
+            return offsets;
+        }
+
         private bool Find()
         {
             foreach (var type in Context.Module.GetTypes())
@@ -135,7 +157,8 @@ namespace NETReactorSlayer.Core.Stages
                     foreach (var method in from method in type.Methods
                              where method.IsStatic && method.HasBody
                              where DotNetUtils.IsMethod(method, "System.String", "(System.Int32)")
-                             where EncryptedResource.IsKnownDecrypter(method, new[] { "System.String" }, true)
+                             where EncryptedResource.IsKnownDecrypter(method, new[] { "System.String" }, true) ||
+                                   EncryptedResource.TryFindSplitDecrypter(method, out _, out _)
                              select method)
                     {
                         FindKeyIv(method);
@@ -222,6 +245,9 @@ namespace NETReactorSlayer.Core.Stages
         {
             if (_key == null)
             {
+                if (_stringOffsets != null && !_stringOffsets.Contains(offset))
+                    return string.Empty; // what the runtime returns for a key that is not a record start
+
                 var length = BitConverter.ToInt32(_decryptedResource, offset);
                 return Encoding.Unicode.GetString(_decryptedResource, offset + 4, length);
             }
@@ -464,6 +490,7 @@ namespace NETReactorSlayer.Core.Stages
         private EncryptedResource _encryptedResource;
         private readonly Dictionary<MethodDef, string> _decrypterMethods = new();
         private StringDecrypterVersion _stringDecrypterVersion;
+        private HashSet<int> _stringOffsets;
         private int _failures;
 
         private enum StringDecrypterVersion { V37, V38 }
