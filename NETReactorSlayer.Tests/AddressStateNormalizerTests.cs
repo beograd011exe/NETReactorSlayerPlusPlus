@@ -31,7 +31,7 @@ namespace NETReactorSlayer.Tests
             AddMethod(module, type, name, MethodSig.CreateStatic(module.CorLibTypes.Void), instructions);
 
         /// <summary>
-        /// NET Reactor 6.x flattened shape, copied from AcmiViewer.App::Main: the dispatcher state lives behind
+        /// NET Reactor 6.x flattened shape, modelled on a real sample: the dispatcher state lives behind
         /// a stack address, the case blocks jump to a "br" trampoline, and the dispatcher's default target loops
         /// back to the trampoline.
         ///   prologue: call Callee1

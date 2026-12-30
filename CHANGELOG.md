@@ -35,7 +35,7 @@ All releases are documented in this file.
 - Type restoring: a parameter used as the object of a field access gets the type that owns the field, not the type of the field's value.
 - Renamer: restoring properties no longer fails on a `get_X` method that returns nothing.
 - GUI: "Unselect All" really turns renaming off (it turned it on); the CLI is found when the GUI is started from another folder; a failed run is reported as failed; the update check understands `v7.0.2` style tags; unexpected CLI output, empty logs and closing the window during a run no longer crash it.
-- All 113 tests pass; deobfuscation results on the Kata CAD samples are unchanged.
+- All 113 tests pass; deobfuscation results on existing samples are unchanged.
 
 ## [v7.0.2 — NETReactorSlayer++](https://github.com/beograd011exe/NETReactorSlayerPlusPlus/compare/v7.0.1...v7.0.2)
 > December 28, 2026
@@ -47,7 +47,7 @@ All releases are documented in this file.
 - Fixed method inlining dropping a call that a branch jumped to, which left methods with an invalid stack.
 - Methods that only VM bytecode refers to are no longer deleted before devirtualization.
 - Type restoring no longer takes many minutes on modules with tens of thousands of methods.
-- All 79 tests pass; deobfuscation output on the Kata CAD samples is unchanged.
+- All 79 tests pass; deobfuscation output on existing samples is unchanged.
 ## [v7.0.1 — NETReactorSlayer++](https://github.com/beograd011exe/NETReactorSlayerPlusPlus/compare/v7.0.0...v7.0.1)
 > December 20, 2026
 ### :wrench: Changes:

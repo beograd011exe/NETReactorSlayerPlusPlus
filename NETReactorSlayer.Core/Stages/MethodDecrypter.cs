@@ -644,7 +644,7 @@ namespace NETReactorSlayer.Core.Stages
         // NET Reactor 6.5 (DecrypterV2 / V6X) body table. Unlike 7.x it does not use the two-section
         // MurmurHash3 header; its 32-byte header, per-body 12-byte header and entry count are XORed with
         // JGl(seed, idx, ctr) = MurmurHash3 finalizer(seed, idx, ctr) | 0x40000000, with fixed seeds/indices
-        // read from the decrypter (0x06006425 on Mastro 8.0.2). The blob has two sections:
+        // read from the decrypter. The blob has two sections:
         //   1. a plain list of 11650 records: 9465 local-signature patches (rva, 4, sigTok) and 2185 full fat
         //      bodies (rva, size, fat header + IL) for the methods NE keeps out of the hashtable (exception
         //      handlers, generic helpers such as the VB My.Forms Create__Instance__). Their EH tables are not
@@ -1017,7 +1017,7 @@ namespace NETReactorSlayer.Core.Stages
             public Dictionary<uint, byte[]> FullBodies;  // method RVA -> fat body (header + IL; EH follows in the image)
         }
 
-        // Parses the decrypted 6.5 body blob. Layout (offsets verified against Mastro 8.0.2, 22,170,319 bytes):
+        // Parses the decrypted 6.5 body blob. Layout (offsets verified against a 6.5 sample):
         //   0x00  8 dwords header, each ^ JGl(5, index, 0)
         //   0x20  uint32 record count of section 1 (11650), then that many records:
         //           patch:     (rva, 4, sigTok)          - write sigTok at rva (fat header localVarSigTok field)

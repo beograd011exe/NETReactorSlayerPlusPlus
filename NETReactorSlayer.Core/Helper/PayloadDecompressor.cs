@@ -27,7 +27,7 @@ namespace NETReactorSlayer.Core.Helper
     /// "The decompressor did not throw" is <b>not</b> proof that it understood the input: BrotliSharpLib returns
     /// an empty buffer for data that is not Brotli, and SharpZipLib can stop early without error. Trying the
     /// codecs in a chain and accepting the first non-throwing result therefore silently returned an empty
-    /// payload for deflate-compressed resources (observed on `IPTV Tools 1.4.1 Elite.exe`, which then failed with
+    /// payload for deflate-compressed resources (observed on a protected sample, which then failed with
     /// a confusing `DataReaderException: There's not enough bytes left to read` from the PE reader). A candidate
     /// only wins when its output actually looks like a module.
     /// </para>
