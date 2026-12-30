@@ -1,6 +1,18 @@
 # CHANGELOG
 All releases are documented in this file.
 
+## [v7.0.5 — NETReactorSlayer++](https://github.com/beograd011exe/NETReactorSlayerPlusPlus/compare/v7.0.4...v7.0.5)
+> December 30, 2026
+### :wrench: Changes:
+- NecroBit: .NET Reactor 6.5 body tables are supported, including methods with exception handlers. `--static-only` restores them too, without running the target.
+- Strings: the 6.5 string decrypter that is split over three methods is recognised, so `--static-only` decrypts strings on these builds.
+- Control flow: 6.5 flattening is removed when several dispatchers share one mask value, when the state is kept in a struct field or stored through an address with a computed value, and when the `<Module>{guid}` constant holder has fewer than 100 fields. String keys that depended on the flattened state now resolve as well.
+- Control flow: fixed methods that were restored with the wrong starting case. A mask seeded with a constant was replaced with 0; it is now only removed when it cancels.
+- Control flow: flags tested by an exception filter (VB `On Error`) are no longer folded to a constant.
+- Cleaner: types that are only referenced from attribute arguments are kept.
+- Known limit: on some 7.x builds `--static-only` cannot restore a method with exception handlers; the log names it.
+- All 128 tests pass; no regressions on 12 older samples.
+
 ## [v7.0.4 — NETReactorSlayer++](https://github.com/beograd011exe/NETReactorSlayerPlusPlus/compare/v7.0.3...v7.0.4)
 > December 29, 2026
 ### :wrench: Changes:
