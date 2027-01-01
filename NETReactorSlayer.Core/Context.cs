@@ -163,6 +163,7 @@ namespace NETReactorSlayer.Core
             try
             {
                 Assembly = Assembly.UnsafeLoadFrom(Options.SourcePath);
+                WindowsDesktopResolver.Register();
                 return true;
             }
             catch (Exception ex)

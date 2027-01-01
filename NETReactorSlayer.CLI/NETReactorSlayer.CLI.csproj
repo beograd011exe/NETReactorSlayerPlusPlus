@@ -9,6 +9,9 @@
 		<OutputType>Exe</OutputType>
 		<AssemblyName>NETReactorSlayer++.CLI</AssemblyName>
 		<Prefer32Bit>true</Prefer32Bit>
+		<!-- The tool must also start on machines that only have a newer runtime than it targets:
+		     WPF targets built for .NET 8 need the version 8 runtime for their decrypters to load. -->
+		<RollForward>LatestMajor</RollForward>
 
 	</PropertyGroup>
 
