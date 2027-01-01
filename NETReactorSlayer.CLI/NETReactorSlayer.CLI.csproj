@@ -8,7 +8,10 @@
 		<OutputPath>..\bin\$(Configuration)\</OutputPath>
 		<OutputType>Exe</OutputType>
 		<AssemblyName>NETReactorSlayer++.CLI</AssemblyName>
-		<Prefer32Bit>true</Prefer32Bit>
+		<!-- x86 only for .NET Framework targets (needed to load 32BITREQUIRED assemblies). The .NET Core
+		     builds must stay AnyCPU, otherwise the 32BITREQUIRED flag makes them fail to load on a 64-bit
+		     newer runtime when RollForward starts them on .NET 8 or later. -->
+		<Prefer32Bit Condition="'$(TargetFramework)' == 'net48'">true</Prefer32Bit>
 		<!-- The tool must also start on machines that only have a newer runtime than it targets:
 		     WPF targets built for .NET 8 need the version 8 runtime for their decrypters to load. -->
 		<RollForward>LatestMajor</RollForward>

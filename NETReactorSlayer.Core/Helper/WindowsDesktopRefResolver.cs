@@ -14,6 +14,7 @@
 */
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -79,21 +80,40 @@ namespace NETReactorSlayer.Core.Helper
 
         private static string FindInDesktopFramework(string name)
         {
+            foreach (var shared in GetDesktopFrameworkRoots())
+            {
+                if (!Directory.Exists(shared))
+                    continue;
+                var dir = Directory.GetDirectories(shared)
+                    .Select(path => new { Path = path, Version = Version.TryParse(Path.GetFileName(path), out var v) ? v : null })
+                    .Where(x => x.Version != null)
+                    .OrderByDescending(x => x.Version)
+                    .FirstOrDefault();
+                if (dir == null)
+                    continue;
+                var file = Path.Combine(dir.Path, name + ".dll");
+                if (File.Exists(file))
+                    return file;
+            }
+            return null;
+        }
+
+        private static IEnumerable<string> GetDesktopFrameworkRoots()
+        {
+            // The runtime lives in <dotnet>/shared/Microsoft.NETCore.App/<version>/, which locates the
+            // shared folder for both the apphost executable and the "dotnet" host.
+            var coreLib = typeof(object).Assembly.Location;
+            if (!string.IsNullOrEmpty(coreLib))
+            {
+                var shared = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(coreLib)));
+                if (!string.IsNullOrEmpty(shared))
+                    yield return Path.Combine(shared, "Microsoft.WindowsDesktop.App");
+            }
+
+            // Fallback: a dotnet root next to the executable (for example the "dotnet" host itself).
             var dotnetRoot = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule?.FileName);
-            if (string.IsNullOrEmpty(dotnetRoot))
-                return null;
-            var shared = Path.Combine(dotnetRoot, "shared", "Microsoft.WindowsDesktop.App");
-            if (!Directory.Exists(shared))
-                return null;
-            var dir = Directory.GetDirectories(shared)
-                .Select(path => new { Path = path, Version = Version.TryParse(Path.GetFileName(path), out var v) ? v : null })
-                .Where(x => x.Version != null)
-                .OrderByDescending(x => x.Version)
-                .FirstOrDefault();
-            if (dir == null)
-                return null;
-            var file = Path.Combine(dir.Path, name + ".dll");
-            return File.Exists(file) ? file : null;
+            if (!string.IsNullOrEmpty(dotnetRoot))
+                yield return Path.Combine(dotnetRoot, "shared", "Microsoft.WindowsDesktop.App");
         }
 
         /// <summary>
