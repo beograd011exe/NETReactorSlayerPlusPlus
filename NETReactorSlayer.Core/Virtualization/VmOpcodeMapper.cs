@@ -13,6 +13,7 @@
     along with NETReactorSlayer.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using dnlib.DotNet;
@@ -230,8 +231,6 @@ namespace NETReactorSlayer.Core.Virtualization
                     : null;
             if (h.Pushes > 0)
             {
-                if (h.CallsOwnReturning("System.Reflection.MemberInfo"))
-                    return new VmSemantic(60); // ldtoken
                 if (h.Code.Any(x => x.Operand is IMethod))
                 {
                     var created = h.Created.Distinct().ToList();
@@ -250,10 +249,31 @@ namespace NETReactorSlayer.Core.Virtualization
                     }
                 }
 
+                var ldtoken = ClassifyLdtoken(h);
+                if (ldtoken != null)
+                    return ldtoken;
+
                 return null;
             }
 
             return h.Code.Count == 4 && h.StoresFlag ? new VmSemantic(160) : null; // endfinally
+        }
+
+        // ldtoken: either the interpreter calls a wrapper of its own that returns the resolved MemberInfo,
+        // or (newer builds) it resolves the token itself. The try path only ever calls Module.ResolveType;
+        // the fallback resolvers (Method/Field/Member) live in catch blocks that the reachable scan does
+        // not visit. The resolved member is boxed into a VM object wrapper (ctor(System.Object)), which a
+        // sizeof-shaped handler (a single ResolveType, pushing the size via the Int32 value class) does
+        // not build.
+        private VmSemantic ClassifyLdtoken(Handler h)
+        {
+            var resolvers = new[] { "ResolveType", "ResolveMethod", "ResolveField", "ResolveMember" }
+                .Count(name => h.Calls("System.Reflection.Module::" + name));
+            if (h.CallsOwnReturning("System.Reflection.MemberInfo") || resolvers >= 2 ||
+                (h.Calls("System.Reflection.Module::ResolveType") && h.Created.Contains("System.Object") &&
+                 !h.Has(Code.Sizeof) && !h.Calls("System.Runtime.InteropServices.Marshal::SizeOf")))
+                return new VmSemantic(60); // ldtoken
+            return null;
         }
 
         private static VmSemantic ClassifyLdelem(Handler h)
