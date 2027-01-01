@@ -1,6 +1,14 @@
 # CHANGELOG
 All releases are documented in this file.
 
+## [v7.0.6 — NETReactorSlayer++](https://github.com/beograd011exe/NETReactorSlayerPlusPlus/compare/v7.0.5...v7.0.6)
+> January 1, 2027
+### :wrench: Changes:
+- Stack VM: handlers that resolve tokens inline (`Module.ResolveType` inside the handler itself, boxing the resolved member into the VM's object wrapper) are now classified as `ldtoken`. Virtualized methods that use them are devirtualized instead of failing with an unsupported opcode; `sizeof`-shaped handlers are still left unmapped.
+- Dynamic decryption on WPF targets: framework assemblies (`PresentationFramework`, `PresentationCore`, `WindowsBase`, `System.Xaml` and related) are resolved while target code runs inside the tool, from the installed Windows Desktop shared framework or from a `winref` folder of reference assemblies next to the executable. Dynamic string decryption no longer fails on WPF targets.
+- Both CLIs roll forward to a newer installed runtime (`LatestMajor`), so targets built for .NET 8 can load their decrypters on machines that only have the .NET 8 runtime.
+- All 128 tests pass.
+
 ## [v7.0.5 — NETReactorSlayer++](https://github.com/beograd011exe/NETReactorSlayerPlusPlus/compare/v7.0.4...v7.0.5)
 > December 30, 2026
 ### :wrench: Changes:
