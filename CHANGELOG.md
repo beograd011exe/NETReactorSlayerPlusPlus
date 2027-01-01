@@ -1,6 +1,14 @@
 # CHANGELOG
 All releases are documented in this file.
 
+## [v7.0.7 — NETReactorSlayer++](https://github.com/beograd011exe/NETReactorSlayerPlusPlus/compare/v7.0.6...v7.0.7)
+> January 1, 2027
+### :wrench: Changes:
+- Cleaner: obfuscator methods whose call sites were already stripped are now deleted instead of kept. `MethodCallRemover` left the stale method operand on NOPed calls, so the keep-referenced scan counted dead calls as live references; the operand is cleared and `Nop` instructions are skipped in the scan. On a .NET Reactor 6.5 WPF target the anti-debug listener methods and their resource are now fully removed.
+- Anti-ILDASM: `SuppressIldasmAttribute` is stripped from the module, the assembly and members, so ILDasm opens the slayed output again.
+- Method decryption: a body-table layout the tool cannot parse is now reported as a harmless warning instead of an error, so a second pass over an already slayed assembly completes cleanly (a leftover listener decrypter can still match the shape probe but holds no parseable table).
+- All 128 tests pass.
+
 ## [v7.0.6 — NETReactorSlayer++](https://github.com/beograd011exe/NETReactorSlayerPlusPlus/compare/v7.0.5...v7.0.6)
 > January 1, 2027
 ### :wrench: Changes:
