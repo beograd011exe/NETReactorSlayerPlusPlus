@@ -32,9 +32,47 @@ namespace NETReactorSlayer.Core.Stages
             FindAndRemoveEmptyMethods();
             FixMdHeaderVersion();
             FixEntrypoint();
+            RemoveSuppressIldasm();
             RemoveCallsToObfuscatorTypes();
             RemoveJunks();
             RemoveObfuscatorTypes();
+        }
+
+        // .NET Reactor flags the assembly (and sometimes members) with SuppressIldasmAttribute so ILDasm
+        // refuses to open the output. Nothing in the slayed assembly still needs it; strip it everywhere.
+        private void RemoveSuppressIldasm()
+        {
+            var removed = 0;
+            void Strip(IHasCustomAttribute holder)
+            {
+                try
+                {
+                    for (var i = 0; i < holder.CustomAttributes.Count; i++)
+                        if (holder.CustomAttributes[i].TypeFullName ==
+                            "System.Runtime.CompilerServices.SuppressIldasmAttribute")
+                        {
+                            holder.CustomAttributes.RemoveAt(i);
+                            i--;
+                            removed++;
+                        }
+                }
+                catch { }
+            }
+
+            Strip(Context.Module);
+            if (Context.Module.Assembly != null)
+                Strip(Context.Module.Assembly);
+            foreach (var type in Context.Module.GetTypes())
+            {
+                Strip(type);
+                foreach (var method in type.Methods)
+                    Strip(method);
+                foreach (var field in type.Fields)
+                    Strip(field);
+            }
+
+            if (removed > 0)
+                Context.Logger.Info($"{removed} SuppressIldasmAttribute(s) removed (anti-ILDASM disabled).");
         }
 
         public static void AddCallToBeRemoved(MethodDef method)
@@ -188,6 +226,11 @@ namespace NETReactorSlayer.Core.Stages
                              .Where(x => x.HasBody && x.Body.HasInstructions && !IsDying(x)).ToList())
                 foreach (var instr in method.Body.Instructions)
                 {
+                    // MethodCallRemover (and de4dot passes) may leave a Nop in place of a removed call.
+                    // A Nop can carry a stale operand in memory; it is not a reference, so skip it or the
+                    // obfuscator method whose calls were just stripped would be kept as "still referenced".
+                    if (instr.OpCode.Code == Code.Nop)
+                        continue;
                     var target = LocalMember(instr.Operand);
                     if (target == null)
                         continue;

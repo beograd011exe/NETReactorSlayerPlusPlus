@@ -68,8 +68,11 @@ namespace NETReactorSlayer.Core.Stages
             {
                 // A "decrypter" can be matched on a build that does not encrypt method bodies at all (NE's
                 // Demo edition, or a newer body-table layout). That is not an error: nothing was modified,
-                // because the module is only reloaded once every body has been parsed.
-                if (ex is DataReaderException or InvalidOperationException)
+                // because the module is only reloaded once every body has been parsed. InvalidMethodBody is
+                // our own parser signal for the same situation: the decrypted blob is not a body table this
+                // build can parse (e.g. a second pass over an already slayed assembly whose leftover
+                // listener decrypter still matches the shape probe).
+                if (ex is DataReaderException or InvalidOperationException or InvalidMethodBody)
                     Context.Logger.Warn(
                         "No method-body table found: this build does not look method-encrypted " +
                         "(or the layout is not supported yet). Methods were left untouched.");

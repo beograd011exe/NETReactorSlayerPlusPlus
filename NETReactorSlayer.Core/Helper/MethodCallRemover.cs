@@ -62,6 +62,10 @@ namespace NETReactorSlayer.Core.Helper
                     if (!info.Find(destMethod))
                         continue;
                     instr.OpCode = OpCodes.Nop;
+                    // Clear the operand too: Cleaner's keep-referenced scan reads instruction operands,
+                    // and a Nop that still carries the old method token would count as a live reference
+                    // and keep the removed obfuscator method (and its resource) alive.
+                    instr.Operand = null;
                     count++;
                 }
                 catch { }
